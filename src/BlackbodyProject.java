@@ -683,6 +683,10 @@ final class BlackbodyProject extends LessonKit {
                       "No: they glow, but only about a tenth as brightly as the hotter surface around them",
                       "Yes: they are cooler than 0 °C",
                       "No: they are hotter than the photosphere")
+                .why("Anything warm glows: Planck's law is above zero at every wavelength for any temperature above absolute zero, and a sunspot is at 3900 K.",
+                     null,
+                     "3900 K is about 3600 °C, hotter than molten steel. A sunspot is cool only next to the 5772 K surface around it.",
+                     "Hotter gas would look brighter, not darker: at every wavelength Bλ rises with temperature.")
                 .scene((r, hud, t) -> {
                     r.labelBelow(v(0, 0, 0), 1, "the Sun", SUN_C, 12.5f);
                     hud.inset("Photosphere and sunspot", 360, 250, this::spotInset);
@@ -756,6 +760,10 @@ final class BlackbodyProject extends LessonKit {
                       "Our eyes adapt to the infrared at night",
                       "It reflects sunlight, which peaks in the visible",
                       "Its moons light it up")
+                .why("At Jupiter's temperature, about 125 K, the Planck curve at visible wavelengths is vanishingly small: your Planck function at 500 nm shows it.",
+                     "Dark adaptation makes your eyes more sensitive, but not to longer wavelengths: they still see only about 400–700 nm.",
+                     null,
+                     "Jupiter's moons are tiny beside it, and they don't make visible light of their own either.")
                 .scene((r, hud, t) -> hud.inset("Wien's law: your points", 300, 230, this::wienInset)));
 
         s.add(step("Check: make a prediction", """
@@ -777,6 +785,9 @@ final class BlackbodyProject extends LessonKit {
                       "Yes: ν = c/λ, so the peaks must match",
                       "No: c / νpeak is a longer wavelength than 502 nm",
                       "No: c / νpeak is a shorter wavelength than 502 nm")
+                .why("Bλ and Bν are amounts per unit wavelength and per unit frequency, and equal steps in λ are not equal steps in ν. The factor λ²/c reshapes the curve before you look for its top.",
+                     null,
+                     "The factor λ²/c grows with wavelength, so it lifts the long-wavelength side of the curve, not the short one.")
                 .scene((r, hud, t) -> r.labelBelow(v(0, 0, 0), 1, "the Sun: 5772 K", SUN_C, 12.5f)));
 
         s.add(step("Task 3: Bλ vs Bν for the Sun", """
@@ -853,6 +864,10 @@ final class BlackbodyProject extends LessonKit {
                       "About 7%, since flux goes as 1/d²",
                       "About 14%, since flux goes as 1/d⁴",
                       "No difference: the solar constant is constant")
+                .why("3.5% is the change in distance. Sunlight spreads over a sphere of area 4πd², so the flux changes faster than the distance does.",
+                     null,
+                     "Flux goes as 1/d², not 1/d⁴: the same power spreads over a sphere's area, 4πd².",
+                     "The solar constant is the flux at the average distance, 1 AU. At other distances the flux changes as 1/d².")
                 .scene((r, hud, t) -> sunEarth(r, null)));
 
         s.add(step("Task 4b: sunlight at every planet", """

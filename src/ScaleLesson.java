@@ -153,6 +153,10 @@ final class ScaleLesson extends LessonKit {
                     + "300,000 km/s = 500 seconds, about 8.3 minutes, to reach us, so the sky would stay bright for "
                     + "8 more minutes.",
                       "Instantly", "About 8 minutes", "About 1 second", "About a day")
+                .why("Light isn't instant: the last light the Sun gave off still has 150 million km to cross at 300,000 km/s.",
+                     null,
+                     "About 1 second is the light time from the Moon. The Sun is about 400 times farther away.",
+                     "Light is much faster than that: work out 150 million km ÷ 300,000 km/s.")
                 .scene((r, hud, t) -> { }));
 
         s.add(step("Check: talking to a spacecraft at Neptune", """
@@ -167,6 +171,10 @@ final class ScaleLesson extends LessonKit {
                       "4.5 × 10⁹ km / 300,000 km/s = 15,000 s, about 4 hours (30 × 8.3 minutes). An answer takes "
                     + "another 4 hours to come back, so a spacecraft out there has to look after itself.",
                       "About 8 minutes", "About 30 minutes", "About 4 hours", "About 4 days")
+                .why("8 minutes is light's trip from the Sun to Earth, 1 AU. Neptune is about 30 times farther.",
+                     "Light takes about 8 minutes per AU, not 1 minute: multiply 30 AU by that.",
+                     null,
+                     "Too long: radio waves cross 1 AU in about 8 minutes, and Neptune is 30 AU away.")
                 .scene((r, hud, t) -> { }));
 
         return new LessonStudio.LessonDef("Beginner", "How Far Is Light?",

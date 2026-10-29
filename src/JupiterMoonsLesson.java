@@ -159,6 +159,10 @@ final class JupiterMoonsLesson extends LessonKit {
                       "Ganymede goes around once while Europa goes around twice, so its period is about 2 × 3.55 = "
                     + "7.1 days (really 7.15). Io, at 1.77 days, fits four times into it.",
                       "About 1.8 days", "About 3.6 days", "About 7.1 days", "About 14 days")
+                .why("1.8 days is Io's period. The question gives you Europa's, 3.55 days, and the 1 : 2 rhythm.",
+                     "3.6 days is Europa's own period. In a 1 : 2 rhythm the two moons don't take the same time.",
+                     null,
+                     "In a 1 : 2 rhythm Ganymede goes round once while Europa goes round twice, not four times.")
                 .scene((r, hud, t) -> drawOrbits(r, scaleV(pos(host.state("Jupiter")), 1 / MMU), 3)));
 
         s.add(step("Check: the fastest moon", """
@@ -176,6 +180,10 @@ final class JupiterMoonsLesson extends LessonKit {
                     + "orbit, and it has a shorter way to go around: Kepler's third law, P² ∝ a³.",
                       "Io, because it is closest to Jupiter", "Callisto, because it is farthest out",
                       "Ganymede, because it is the biggest", "They all take the same time")
+                .why(null,
+                     "Farther out, Jupiter's pull is weaker, so a moon moves more slowly, and it has farther to go. Look at the moons' clocks in the scene.",
+                     "A moon's own size barely affects its period; its distance from Jupiter does (Kepler's third law).",
+                     "Watch the clocks: the moons are in a 1 : 2 : 4 rhythm, so their periods are all different.")
                 .scene((r, hud, t) -> drawOrbits(r, scaleV(pos(host.state("Jupiter")), 1 / MMU), 4)));
 
         return new LessonStudio.LessonDef("Intermediate", "Jupiter's Moons in Step",

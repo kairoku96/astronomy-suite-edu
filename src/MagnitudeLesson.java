@@ -446,6 +446,10 @@ final class MagnitudeLesson extends LessonKit {
                       "Dust between the stars blocks those colours",
                       "Its electron can only jump between fixed energy levels",
                       "The star doesn't make light at those colours")
+                .why("Cool hydrogen gas is clear. It takes out only a few thin lines, and every other colour, red included, gets through.",
+                     "Dust dims and reddens starlight smoothly across all colours. It can't cut out a few exact colours.",
+                     null,
+                     "The star's hot surface makes light at every colour. The lines are taken out by the gas the light passes through.")
                 .scene((r, hud, t) -> hud.inset("Energy levels of hydrogen", 270, 300, MagnitudeLesson::bohrInset)));
 
         s.add(step("Check: a fingerprint", """
@@ -467,6 +471,10 @@ final class MagnitudeLesson extends LessonKit {
                     + "visiting them.",
                       "The star's outer layers contain hydrogen", "The star is moving toward us",
                       "The star is exactly as hot as the lab gas", "The star is surrounded by a cloud of dust")
+                .why(null,
+                     "Motion toward us would shift the lines to shorter wavelengths (a blueshift). These sit at exactly the lab wavelengths.",
+                     "The wavelengths tell you which element is there, not how hot it is: hydrogen's lines sit at the same wavelengths at any temperature; only their strength changes.",
+                     "Dust dims starlight smoothly across all colours; it doesn't leave thin lines at hydrogen's exact wavelengths.")
                 .scene((r, hud, t) -> {
                     hud.title("Two spectra", ACCENT);
                     hud.row("hot hydrogen in the lab", "bright lines at 656 nm and 486 nm");
@@ -489,6 +497,10 @@ final class MagnitudeLesson extends LessonKit {
                     + "few atoms lifted that high; a very hot star strips the electron off altogether. In between, near "
                     + "10,000 K (A stars like Vega), the most atoms sit in the second level, so the lines are strongest.",
                       "A cool red star, 3,000 K", "The Sun, 5,800 K", "Vega, about 10,000 K", "A blue O star, 40,000 K")
+                .why("At 3,000 K hardly any hydrogen atoms have their electron lifted to the second level, and visible hydrogen lines need atoms that start there.",
+                     "The Sun's hydrogen lines are there but not the strongest: at 5,800 K only a small share of atoms have their electron in the second level. What happens at higher temperatures?",
+                     null,
+                     "At 40,000 K almost all the hydrogen is ionized: the electron has been stripped off, so few atoms are left to absorb.")
                 .scene((r, hud, t) -> {
                     hud.title("Four stars", ACCENT);
                     hud.row("cool red M star", "3,000 K", new Color(255, 190, 120));
@@ -510,6 +522,10 @@ final class MagnitudeLesson extends LessonKit {
                       "m = −2.5 log₁₀(2.5 × 10⁻⁹ / 2.518 × 10⁻⁸) = −2.5 log₁₀(0.0993) = −2.5 × (−1.003) ≈ +2.5. "
                     + "It is 10 times fainter than Vega, and a factor of 10 is 2.5 magnitudes.",
                       "−2.5", "+0.1", "+2.5", "+10")
+                .why("Check the sign: the star is fainter than Vega, and fainter stars have larger, more positive magnitudes.",
+                     "0.1 is the flux ratio itself. The magnitude is −2.5 log₁₀ of that ratio.",
+                     null,
+                     "A factor of 10 in flux is not 10 magnitudes: magnitudes follow the logarithm of the flux, and 5 magnitudes is a factor of 100.")
                 .scene((r, hud, t) -> labelStars(r, SUMMER)));
 
         s.add(step("Check: the Sun's absolute magnitude", """
@@ -522,6 +538,10 @@ final class MagnitudeLesson extends LessonKit {
                       "d = 1.5 × 10¹¹ / 3 × 10¹⁶ = 5 × 10⁻⁶ pc. M = m − 5 log₁₀(d / 10 pc) = −26.8 − 5 log₁₀(5 × 10⁻⁷) "
                     + "= −26.8 + 31.5 = +4.7.",
                       "About +4.7", "About −26.8", "About +31.5", "About −31.5")
+                .why(null,
+                     "−26.8 is the Sun's apparent magnitude, seen from 1 AU. Absolute magnitude is how bright it would look from 10 pc, much farther away.",
+                     "+31.5 is the distance term, −5 log₁₀(d / 10 pc), on its own. Add it to the apparent magnitude, m = −26.8.",
+                     "Moved out to 10 pc the Sun would look much fainter, so its magnitude must go up, not down. Check the sign of the distance term.")
                 .scene((r, hud, t) -> {
                     double[] e = scaleV(pos(host.state("Earth")), 1 / AU);
                     r.line(v(0, 0, 0), e, alpha(SUN_C, 170), 1.6f, true);
@@ -545,6 +565,10 @@ final class MagnitudeLesson extends LessonKit {
                     + "distance (ignoring dust, which reddens starlight).",
                       "V and B − V both increase by 5", "V increases by 5; B − V stays the same",
                       "V stays the same; B − V increases", "Both stay the same")
+                .why("B and V both grow by 5, and B − V is their difference. What happens to a difference when both numbers grow by the same amount?",
+                     null,
+                     "Ten times farther, the star sends 100 times less flux in every band, so its apparent magnitude V must change.",
+                     "V is an apparent magnitude: ten times farther away, 100 times less flux reaches us, and the star looks fainter.")
                 .scene((r, hud, t) -> r.label(host.skyEnu("Rigel"), "Rigel", starColor(tFromBv(-0.03)), 12.5f, 0, -18)));
 
         return new LessonStudio.LessonDef("Intermediate", "How Bright?",

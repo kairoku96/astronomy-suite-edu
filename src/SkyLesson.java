@@ -201,6 +201,10 @@ final class SkyLesson extends LessonKit {
                     + "around from north through east: N 0°, E 90°, S 180°, W 270°. So altitude 45°, azimuth 270°.",
                       "Altitude 45°, azimuth 270°", "Altitude 270°, azimuth 45°",
                       "Altitude 45°, azimuth 90°", "Altitude 90°, azimuth 270°")
+                .why(null,
+                     "Swapped: altitude runs only from 0° at the horizon to 90° at the zenith, so it can't be 270°.",
+                     "Azimuth 90° is due east, but this planet is due west. Azimuth counts round from north through east.",
+                     "Altitude 90° is the zenith, straight overhead. The planet is only halfway up.")
                 .scene((r, hud, t) -> {
                     double[] w0 = enu(270, 0), z = v(0, 0, 1);
                     arc(r, w0, z, alpha(INK, 150), 1.6f, true);
@@ -231,6 +235,10 @@ final class SkyLesson extends LessonKit {
                     + "higher than in Mississauga, and more stars are circumpolar. Keep going north and it climbs to "
                     + "90°, straight overhead at the North Pole.",
                       "43.5°, the same as in Mississauga", "About 64°", "About 26° (90° − 64°)", "Straight overhead, 90°")
+                .why("The pole's height changes as you travel north or south: that's how sailors found their latitude.",
+                     null,
+                     "90° − 64° is the pole's angle from the zenith, not its height above the horizon.",
+                     "The pole stands straight overhead only at the North Pole, latitude 90°.")
                 .scene((r, hud, t) -> {
                     double[] ncp = host.skyEnuRaDec(0, 90);
                     arc(r, enu(0, 0), ncp, PERI_C, 3f, false);
@@ -415,6 +423,10 @@ final class SkyLesson extends LessonKit {
                       "Yes, all night long",
                       "No, it is only above the horizon in daytime",
                       "Only just before dawn, in the east")
+                .why(null,
+                     "Stars that are up all night are about 12 h of RA from the Sun, opposite it in the sky. Alphecca's RA is only a few hours from the Sun's.",
+                     "It's 9 pm, after dark, and Alphecca is marked above the western horizon, so it is up at night.",
+                     "Stars that rise just before dawn are a few hours west of the Sun, at smaller RA. Alphecca's RA is larger than the Sun's: it is east of the Sun.")
                 .scene((r, hud, t) -> {
                     double[] a = host.skyEnu("Alphecca"), ab = host.skyBody("Alphecca"), sun = host.skyBody("Sun");
                     r.ring(a, 11, SUN_C, 2f);
@@ -440,6 +452,10 @@ final class SkyLesson extends LessonKit {
                       "At transit the zenith angle is |φ − δ| = 43.5° − 2.6° = 40.9°, so the altitude is "
                     + "90° − 40.9° ≈ 49°. That happens around 2 am (daylight time), when its hour angle is zero.",
                       "2.6°", "About 49°", "43.5°", "About 87°")
+                .why("2.6° is Saturn's declination, its angle from the celestial equator, not its height above your horizon.",
+                     null,
+                     "43.5° is your latitude: the height of the celestial pole, not of Saturn.",
+                     "That's how high Saturn would get seen from the equator. At transit the zenith angle is |φ − δ|, and you're at φ = 43.5°.")
                 .scene((r, hud, t) -> {
                     double[] sb = host.skyBody("Saturn");
                     aboveHorizon(r, decCircle(sb[3], 240), alpha(ORANGE, 200), 2f, true);

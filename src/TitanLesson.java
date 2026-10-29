@@ -291,6 +291,10 @@ final class TitanLesson extends LessonKit {
                     + "must sample faster than twice per orbit, so at least every 7 nights or so.",
                       "A clean sine curve with a 16-day period", "A sine curve with an 8-day period",
                       "Nearly the same offset every time, so no period at all", "Random scatter")
+                .why("To trace a curve you need several points per orbit. Compare 16 nights with Titan's period: where is Titan each time you look?",
+                     "Nothing in Titan's motion or in your schedule repeats every 8 days. Compare 16 nights with Titan's period.",
+                     null,
+                     "Titan's orbit is regular, so regularly spaced looks can't give random scatter. Compare 16 nights with Titan's period.")
                 .scene((r, hud, t) -> r.ring(host.skyEnu("Titan"), 9, GREEN, 1.8f)));
 
         return new LessonStudio.LessonDef("Intermediate", "Titan Lab",

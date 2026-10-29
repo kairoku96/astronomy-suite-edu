@@ -293,6 +293,10 @@ final class BlackbodyLesson extends LessonKit {
                       "F = σT⁴, so F(G) / F(M) = (6000 / 3000)⁴ = 2⁴ = 16. Each square metre of the G star "
                     + "radiates 16 times more.",
                       "2 times", "4 times", "16 times", "1600 times")
+                .why("2 is the ratio of the temperatures. Surface flux grows much faster than temperature: F = σT⁴.",
+                     "That's (6000 / 3000)², the second power. Stefan–Boltzmann has T to the fourth: F = σT⁴.",
+                     null,
+                     "That brings in the stars' sizes, which gives their luminosities. Surface flux is per square metre of surface, so size doesn't enter.")
                 .scene((r, hud, t) -> {
                     double[] c0 = v(3.8, 0, 0);
                     Color col = starColor(3000);
@@ -311,6 +315,10 @@ final class BlackbodyLesson extends LessonKit {
                 .quiz("How much more luminous is the G star?", 3,
                       "L = 4πR²σT⁴, so L(G) / L(M) = (1 / 0.1)² × (6000 / 3000)⁴ = 100 × 16 = 1600.",
                       "16 times", "100 times", "160 times", "1600 times")
+                .why("16 is the flux from each square metre. The G star also has far more square metres: its surface area is 4πR².",
+                     "100 is the ratio of the surface areas alone. Each square metre of the hotter star also gives off more: F = σT⁴.",
+                     "That uses the ratio of the radii, 10, without squaring it. Surface area goes as R².",
+                     null)
                 .scene((r, hud, t) -> {
                     double[] c0 = v(3.8, 0, 0);
                     Color col = starColor(3000);
@@ -331,6 +339,10 @@ final class BlackbodyLesson extends LessonKit {
                     + "middle of the visible band (380–750 nm). Our eyes evolved to use the light the Sun "
                     + "gives most of.",
                       "About 50 nm, ultraviolet", "About 500 nm, in the visible", "About 5 µm, infrared", "About 1 mm, radio")
+                .why("A peak in the ultraviolet belongs to a star about ten times hotter than the Sun. Check the powers of ten in λmax = 2.898 × 10⁻³ m·K / T.",
+                     null,
+                     "A peak at 5 µm belongs to something at about 600 K, like a hot oven, far cooler than the Sun. Check the powers of ten in Wien's law.",
+                     "A peak near 1 mm belongs to something only a few kelvin above absolute zero, like the cosmic microwave background. Check the powers of ten in Wien's law.")
                 .scene((r, hud, t) -> hud.inset("Planck curve", 290, 220, (g, b) -> planckInset(g, b, 5800))));
 
         return new LessonStudio.LessonDef("Intermediate", "Hot Bodies Glow",

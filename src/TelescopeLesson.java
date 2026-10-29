@@ -364,6 +364,10 @@ final class TelescopeLesson extends LessonKit {
                       "Collecting area goes as D²: (100 cm / 1 cm)² = 10⁴. The exposure is 30 times longer than "
                     + "the eye's 1/30 s, so the telescope collects 10⁴ × 30 = 3 × 10⁵ times more photons.",
                       "100×", "10⁴×", "3 × 10⁵×", "3 × 10⁶×")
+                .why("100 is the ratio of the diameters. Collecting area goes as D², and the exposure is longer than your eye's, too.",
+                     "That's the extra collecting area alone. The camera also adds up light for longer than your eye's 1/30 s.",
+                     null,
+                     "Too many: check the time factor, 1 s ÷ (1/30 s), and the area factor, (100 cm / 1 cm)².")
                 .scene((r, hud, t) -> {
                     hud.title("The two light buckets", ACCENT);
                     hud.row("your eye", "1 cm aperture,  1/30 s");
@@ -538,6 +542,10 @@ final class TelescopeLesson extends LessonKit {
                     + "finer than 0.1″.",
                       "Your eye", "A 1-m telescope in space, visible light (0.55 µm)", "A 1-m telescope in the infrared with AO",
                       "A 10-m telescope in the infrared with AO")
+                .why("Your eye resolves about 1′, which is 60″: hundreds of times too coarse to split stars 0.1″ apart.",
+                     "Above the air there's no seeing, but diffraction still sets a limit: 0.25″ × 0.55 / 1 = 0.14″, a little too coarse for 0.1″.",
+                     "Adaptive optics removes the seeing, but in the infrared the longer wavelength makes diffraction worse: 0.25″ × 2.2 / 1 = 0.55″.",
+                     null)
                 .scene((r, hud, t) -> {
                     hud.title("Binary star, 0.1″ apart", ACCENT);
                     hud.row("sharpest possible (diffraction)", arcsec(rayleigh()), ACCENT);
@@ -573,6 +581,10 @@ final class TelescopeLesson extends LessonKit {
                     + "1.22 × 2.2 µm / 1 m = 0.55″. Only the 10-m in K with AO reaches 0.055″ < 0.1″.",
                       "Your eye", "A 1-m telescope in space, V band (550 nm)", "A 1-m telescope in K band with AO",
                       "A 10-m telescope in K band with AO")
+                .why("Your eye resolves about 1′, which is 60″: hundreds of times too coarse to split stars 0.1″ apart.",
+                     "There's no seeing in space, but diffraction still sets a limit: 1.22 × 550 nm / 1 m = 0.14″, a little too coarse for 0.1″.",
+                     "AO removes the seeing, but at 2.2 µm diffraction is worse: 1.22 × 2.2 µm / 1 m = 0.55″.",
+                     null)
                 .scene((r, hud, t) -> {
                     hud.title("Binary: 0.1″", ACCENT);
                     hud.row("diffraction limit 1.22 λ/D", angle(rayleigh()), ACCENT);
@@ -638,6 +650,10 @@ final class TelescopeLesson extends LessonKit {
                     + "10⁻³ / 1.2 × 10⁷ = 8 × 10⁻¹¹ rad. Times 206,265: 1.7 × 10⁻⁵″, about 17 µas. That "
                     + "is like reading a newspaper in New York from Paris.",
                       "About 1″", "About 17 µas (1.7 × 10⁻⁵″)", "About 0.05″", "About 17 mas")
+                .why("About 1″ is what a big optical telescope gets through the air. An Earth-sized baseline is millions of times bigger than any single dish.",
+                     null,
+                     "0.05″ is about what a 10-m telescope reaches in the infrared with AO. The baseline here is Earth's whole diameter, 12,000 km.",
+                     "Check your units: λ and B both in metres (1 mm = 10⁻³ m, 6000 km = 6 × 10⁶ m), and 1″ = 1000 mas = 10⁶ µas.")
                 .scene((r, hud, t) -> {
                     drawBaseline(r, 1.2e7, "B = 2 × 6000 km");
                     hud.title("Earth-sized interferometer", ACCENT);

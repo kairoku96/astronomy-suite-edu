@@ -200,7 +200,12 @@ follows the real Mercury through perihelion and aphelion; the flux lesson hides
 every planet and wraps the real Sun in a Gaussian bubble, then flies in close to
 its textured surface. You keep the normal camera controls (drag, scroll;
 double-click returns to the step's view). The panel holds the narration, sliders
-and "check yourself" questions. **Esc** or **← Lessons** restores the simulation
+and "check yourself" questions. A wrong answer says what that choice gets wrong without
+giving the right one away, and a **Stuck? Ask the tutor for a hint** link sends the AI
+assistant a hint request (it sees the step and won't give check answers away); every step
+also has an **Ask the tutor about this step** link. The app remembers whether you answered
+each check right the first time, on your latest run through its lesson, and the lesson
+list shows the counts. **Esc** or **← Lessons** restores the simulation
 exactly as you left it: visibility, date, time speed and camera.
 
 The AST221 bundle's twelve lessons follow the first half of a first astrophysics course (UTM's AST221,
@@ -238,7 +243,7 @@ files (`*Lesson.java`) are in `LessonKit.java`.
 
 Developer flags: `-Dsss.course=AST101` picks the course bundle (default AST221) for the flags below; `-Dsss.lesson=N` starts lesson N of it at start-up (0 = just open the lesson list);
 `-Dsss.lessonshot=<dir>` renders every step of every lesson to PNGs head-less and exits
-(add `-Dsss.lessonshot.only=3,5` for just those lessons, and `-Dsss.lessonshot.solve=true` to fill and run each code cell first);
+(add `-Dsss.lessonshot.only=3,5` for just those lessons, `-Dsss.lessonshot.solve=true` to fill and run each code cell first, and `-Dsss.lessonshot.wrong=true` to also shoot each check just after a wrong answer);
 `-Dsss.missionshot=<dir>[,id…]` renders every timeline event of the missions (e.g.
 `out/m,apollo11`) head-less and exits.
 

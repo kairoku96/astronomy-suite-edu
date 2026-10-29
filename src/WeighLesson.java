@@ -315,6 +315,10 @@ final class WeighLesson extends LessonKit {
                     + "M = 0.05³ / 0.01158² = 1.25 × 10⁻⁴ / 1.34 × 10⁻⁴ ≈ 0.93 solar masses. The planet is about "
                     + "0.46 Jupiter masses, 0.04% of that, so M(total) ≈ M(star) is an excellent approximation.",
                       "About 0.05 solar masses", "About 0.93 solar masses", "About 1.9 solar masses", "About 11 solar masses")
+                .why("0.05 is the orbit's size in AU. The mass comes from Kepler's third law, M = a³ / P², with P in years.",
+                     null,
+                     "Check each piece of M = a³ / P²: P in years is 4.23 / 365.25, and a = 0.05 AU is cubed.",
+                     "Much too heavy for a Sun-like star. Check that P is in years (4.23 / 365.25), that a is cubed and that P is squared.")
                 .scene((r, hud, t) -> {
                     int n = 90;
                     double[][] ring = new double[n][];
@@ -336,6 +340,10 @@ final class WeighLesson extends LessonKit {
                       "P² = a³ / M = 1 / 2, so P = 0.71 years. A heavier star pulls harder, so the planet "
                     + "has to move faster to stay in a 1 AU orbit, and it gets round sooner.",
                       "Shorter: about 0.71 years", "Longer: about 1.41 years", "Shorter: 0.5 years", "The same: 1 year")
+                .why(null,
+                     "A heavier star pulls harder. To stay on a 1 AU orbit, must the planet move faster or slower?",
+                     "P² = a³ / M gives P² = 1/2. That's P squared, so take the square root.",
+                     "The period depends on the star's mass as well: Newton's version of Kepler's law is P² = a³ / M.")
                 .scene((r, hud, t) -> {
                     int n = 120;
                     double[][] ring = new double[n][];

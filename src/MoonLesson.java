@@ -337,6 +337,10 @@ final class MoonLesson extends LessonKit {
                     + "the Moon are 90° apart in our sky. We see half of the lit half: half the disc. It is high in the "
                     + "south at sunset.",
                       "0°: it's next to the Sun", "45°", "90°", "180°: it's opposite the Sun")
+                .why("Next to the Sun, the Moon turns its dark side to us: that's new moon.",
+                     "At 45° from the Sun we'd see a crescent, less than half the disc lit. Follow the Moon farther round its orbit in the scene.",
+                     null,
+                     "Opposite the Sun, the Moon shows us its whole lit side: that's full moon.")
                 .scene((r, hud, t) -> drawOrbit(r, scaleV(earth(host.simTime()), 1 / KMU))));
 
         s.add(step("Check: eclipses and phases", """
@@ -353,6 +357,10 @@ final class MoonLesson extends LessonKit {
                     + "the Sun line, about twice a year.",
                       "Solar at new moon, lunar at full moon", "Solar at full moon, lunar at new moon",
                       "Both at any phase", "Both only at first quarter")
+                .why(null,
+                     "Swapped: at full moon the Moon is on the far side of Earth from the Sun, so it can't get in front of the Sun.",
+                     "Sun, Earth and Moon have to line up for a shadow to land. At most phases the Moon is off to one side.",
+                     "At first quarter the Moon is 90° from the Sun in our sky: nothing is in line to cast a shadow.")
                 .scene((r, hud, t) -> drawOrbit(r, scaleV(earth(host.simTime()), 1 / KMU))));
 
         return new LessonStudio.LessonDef("Beginner", "Moon Phases and Eclipses",

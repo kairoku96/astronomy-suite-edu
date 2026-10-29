@@ -511,6 +511,7 @@ final class AppWindow {
         // Education menu: lessons (run inside this window), plus the orbit overlays for the live sim
         panel.lessonStudio = new LessonStudio(panel, panel.new LessonHost(), panel::onLessonActiveChanged);
         panel.lessonStudio.setVisible(false);
+        panel.lessonStudio.askTutor = ask -> AiAssistant.showAiChat(frame, panel, ask);
         JMenu educationMenu = new JMenu("Education");
         JMenuItem studioItem = new JMenuItem("Lessons...");
         studioItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_L, InputEvent.CTRL_DOWN_MASK));

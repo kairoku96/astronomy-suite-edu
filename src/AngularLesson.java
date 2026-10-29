@@ -593,6 +593,10 @@ final class AngularLesson extends LessonKit {
                       "θ = D / d = 3.5 × 10³ / 3.8 × 10⁵ = 0.0092 rad, and 0.0092 × 57.3° = 0.53°: about half a "
                     + "degree, the same as the Sun (1.4 × 10⁶ km / 1.5 × 10⁸ km = 0.0093 rad).",
                       "About 5°", "About 0.5°", "About 0.05°", "About 30°")
+                .why("5° is about three fingers' width at arm's length, far more than the Moon covers. Redo θ = D / d, then turn radians into degrees once, with × 57.3.",
+                     null,
+                     "Too small: check the powers of ten in 3.5 × 10³ / 3.8 × 10⁵, and that you turned radians into degrees with × 57.3.",
+                     "30° is a third of the way from the horizon to the zenith. Check that you turned radians into degrees only once.")
                 .scene((r, hud, t) -> {
                     double[] m = scaleV(pos(host.state("Moon")), 1 / KM);
                     r.ring(m, 4, alpha(INK, 160), 1.4f);
@@ -615,6 +619,10 @@ final class AngularLesson extends LessonKit {
                     + "half your little finger at arm's length. The Sun comes out the same: "
                     + "57.3° × 1.4 × 10⁶ km / 1.5 × 10⁸ km = 0.53°.",
                       "About 5°", "About 0.5°", "About 0.05°", "About 30°")
+                .why("5° is about three fingers' width at arm's length, far more than the Moon covers. Redo 57.3° × D / d with the Moon's numbers.",
+                     null,
+                     "Too small: check the powers of ten in 3.5 × 10³ / 3.8 × 10⁵ before you multiply by 57.3°.",
+                     "30° is a third of the way from the horizon to the zenith: a Moon that big would fill a huge piece of sky. Multiply by 57.3° only once.")
                 .scene((r, hud, t) -> {
                     double[] m = scaleV(pos(host.state("Moon")), 1 / KM);
                     r.ring(m, 4, alpha(INK, 160), 1.4f);
@@ -634,6 +642,10 @@ final class AngularLesson extends LessonKit {
                       "α = R / d = 7 × 10⁵ / 1.5 × 10⁸ = 4.7 × 10⁻³ rad, so Ω ≈ πα² = π × (4.7 × 10⁻³)² ≈ "
                     + "6.8 × 10⁻⁵ sr. Divide by 4π sr: the Sun fills about 5 millionths of the sky.",
                       "4π sr", "4.7 × 10⁻³ sr", "6.8 × 10⁻⁵ sr", "0.53 sr")
+                .why("4π steradians is the whole sky, every direction at once. The Sun is a small disc in it.",
+                     "That's α = R / d, the Sun's angular radius in radians: an angle, not an area on the sky. A small disc covers Ω ≈ πα².",
+                     null,
+                     "0.53 is the Sun's angular diameter in degrees, an angle. Solid angle is an area on the sky, in steradians.")
                 .scene((r, hud, t) -> {
                     double[] p = scaleV(pos(host.state("Earth")), 1 / AU);
                     r.line(v(0, 0, 0), p, alpha(SUN_C, 170), 1.6f, true);

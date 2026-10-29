@@ -6741,6 +6741,7 @@ public class SolarSystemSimulation extends JPanel
             f.setSize(1600, 960);
             f.addNotify();                                     // realise (never shown) so layout is complete
             sim.lessonStudio.aiSnapshot = sim::aiContextSnapshot;
+            sim.lessonStudio.askTutor = _ -> { };              // no chat head-less, but show its links as the app does
             sim.lessonStudio.renderShots(lessonDir, root, sim::advanceFrame);
             f.dispose();
             System.out.println("Lesson shots complete: " + lessonDir);

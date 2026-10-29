@@ -200,6 +200,10 @@ final class KirkwoodLesson extends LessonKit {
                       "Its year must be 11.9 / 2 = 5.9 years. Then a = P^(2/3) = 5.9^(2/3) = 3.3 AU, the 2:1 gap. "
                     + "Halving the distance (2.6 AU) isn't right: the period goes as a^1.5, not as a.",
                       "2.6 AU, half Jupiter's distance", "About 3.3 AU", "About 4.1 AU", "About 1.5 AU")
+                .why("Half the distance doesn't mean half the period: P² = a³, so P goes as a^1.5. Find the period first (half of 11.9 years), then a.",
+                     null,
+                     "An asteroid at 4.1 AU takes about 8.3 years, close to three orbits for every two of Jupiter's. You want two orbits per Jupiter orbit.",
+                     "At 1.5 AU an asteroid goes around in under 2 years, six or more times per Jupiter orbit, and that's inside Mars's orbit. Use P = 11.9 / 2 years and P² = a³.")
                 .scene((r, hud, t) -> hud.inset("Asteroids by orbit size", 330, 220, (g, b) -> histInset(g, b, Double.NaN))));
 
         s.add(step("Check: an empty orbit", """
@@ -216,6 +220,10 @@ final class KirkwoodLesson extends LessonKit {
                     + "thrown out. Some of the meteorites that land on Earth started there.",
                       "No asteroids ever formed there", "The Sun's heat evaporated them",
                       "Jupiter's repeated tugs at the same spot changed their orbits", "They crashed into Mars")
+                .why("Orbits just inside and outside 2.50 AU are crowded, so asteroids did form all through this region. Something removed them from this one orbit.",
+                     "The gap is in the middle of the belt: asteroids closer to the Sun survive fine, so heat can't have picked out this one orbit.",
+                     null,
+                     "Mars orbits at 1.5 AU, far inside 2.50 AU. An asteroid can only reach Mars after something stretches its orbit. What could do that?")
                 .scene((r, hud, t) -> hud.inset("Asteroids by orbit size", 330, 220, (g, b) -> histInset(g, b, Double.NaN))));
 
         return new LessonStudio.LessonDef("Intermediate", "Gaps in the Asteroid Belt",

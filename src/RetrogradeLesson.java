@@ -247,6 +247,10 @@ final class RetrogradeLesson extends LessonKit {
                     + "itself keeps going forward the whole time.",
                       "Around opposition, when Earth overtakes it", "When Mars really stops and turns around",
                       "When Mars is behind the Sun", "Every night, around midnight")
+                .why(null,
+                     "Mars never stops on its orbit: it keeps going forward the whole time. The backward drift is in our line of sight to it.",
+                     "When Mars is behind the Sun it's lost in the Sun's glare, and Earth isn't passing it. Look at where Earth is when the drift reverses.",
+                     "The nightly swing from east to west is Earth spinning. Retrograde is a slow drift against the stars that lasts weeks, about once every 26 months.")
                 .scene((r, hud, t) -> { }));
 
         s.add(step("Check: a small, nearly full Venus", """
@@ -267,6 +271,10 @@ final class RetrogradeLesson extends LessonKit {
                       "On the far side of the Sun: Venus orbits the Sun",
                       "Behind the Earth, opposite the Sun",
                       "Close to Earth: the Moon goes around Venus")
+                .why("From between us and the Sun, Venus would turn mostly its dark side to us: a thin crescent, and a big one, since it would be close.",
+                     null,
+                     "Venus is never seen opposite the Sun: it always stays within about 47° of it in our sky.",
+                     "Venus has no moon, and a moon wouldn't light it anyway. Its phase depends on where Venus is relative to the Sun and to us.")
                 .scene((r, hud, t) -> { }));
 
         return new LessonStudio.LessonDef("Beginner", "Mars Goes Backwards",

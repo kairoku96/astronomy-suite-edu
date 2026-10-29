@@ -88,15 +88,21 @@ public final class LessonStudio extends JPanel {
     /** A lesson's live scene for one step: draw 3-D primitives into {@code r}, readouts into {@code hud}. */
     @FunctionalInterface interface Scene { void draw(R3 r, Hud hud, double t); }
 
-    /** One multiple-choice check. {@code picked} remembers wrong tries so they stay marked. */
+    /** One multiple-choice check. {@code tried} remembers wrong tries so they stay marked. */
     static final class Quiz {
         final String question; final String[] options; final int correct; final String explain;
+        /** For each wrong option, why it is wrong (without giving the answer away); null at the right one. */
+        String[] why;
         final boolean[] tried; boolean solved;
+        /** Whether the first pick since the lesson started was right; null until a pick. */
+        Boolean firstTry;
+        /** The latest wrong pick, whose feedback is shown, or -1. */
+        int lastWrong = -1;
         Quiz(String question, int correct, String explain, String... options) {
             this.question = question; this.correct = correct; this.explain = explain;
             this.options = options; this.tried = new boolean[options.length];
         }
-        void reset() { java.util.Arrays.fill(tried, false); solved = false; }
+        void reset() { java.util.Arrays.fill(tried, false); solved = false; firstTry = null; lastWrong = -1; }
     }
 
     /** One step of a lesson: a narrated 3-D scene with optional controls and quiz. */
@@ -143,6 +149,19 @@ public final class LessonStudio extends JPanel {
         Step scene(Scene s) { scene = s; return this; }
         Step quiz(String q, int correct, String explain, String... options) {
             quiz = new Quiz(q, correct, explain, options); return this;
+        }
+        /**
+         * The feedback for each wrong answer of this step's check, one per option in order, with
+         * null at the right one: what the pick gets wrong, pointing back to the idea, not to the answer.
+         */
+        Step why(String... perOption) {
+            if (quiz == null || perOption.length != quiz.options.length || perOption[quiz.correct] != null)
+                throw new IllegalStateException("\"" + title + "\": why() needs one entry per option, null at the right one");
+            for (int k = 0; k < perOption.length; k++)
+                if (k != quiz.correct && (perOption[k] == null || perOption[k].isBlank()))
+                    throw new IllegalStateException("\"" + title + "\": no feedback for option " + (char) ('A' + k));
+            quiz.why = perOption;
+            return this;
         }
     }
 
@@ -327,7 +346,9 @@ public final class LessonStudio extends JPanel {
     private final JLabel stepCount = new JLabel();
     private final RichText stepTitle = new RichText(21f);
     private final RichText body = new RichText();
-    private final JPanel controlsBox = new JPanel(), quizBox = new JPanel();
+    private final JPanel controlsBox = new JPanel(), quizBox = new JPanel(), tutorBox = new JPanel();
+    /** Opens the AI tutor, sending the message if it isn't null; set by the main window (none when head-less). */
+    Consumer<String> askTutor;
     private final JButton prevBtn = new JButton("Back"), nextBtn = new JButton("Next  →");
     private final JScrollPane sideScroll;
     private Controls controls;
@@ -402,7 +423,9 @@ public final class LessonStudio extends JPanel {
         controlsBox.setLayout(new BoxLayout(controlsBox, BoxLayout.Y_AXIS));
         quizBox.setOpaque(false);
         quizBox.setLayout(new BoxLayout(quizBox, BoxLayout.Y_AXIS));
-        for (JComponent c : new JComponent[]{body, controlsBox, quizBox}) {
+        tutorBox.setOpaque(false);
+        tutorBox.setLayout(new BoxLayout(tutorBox, BoxLayout.Y_AXIS));
+        for (JComponent c : new JComponent[]{body, controlsBox, quizBox, tutorBox}) {
             c.setAlignmentX(LEFT_ALIGNMENT);
             content.add(c);
         }
@@ -575,6 +598,7 @@ public final class LessonStudio extends JPanel {
 
     private void rebuildQuiz(Step s) {
         quizBox.removeAll();
+        rebuildTutor(s);
         Quiz q = s.quiz;
         if (q == null) return;
         quizBox.add(Box.createVerticalStrut(10));
@@ -584,12 +608,9 @@ public final class LessonStudio extends JPanel {
         quizBox.add(Box.createVerticalStrut(6));
         for (int k = 0; k < q.options.length; k++) {
             final int pick = k;
-            JButton b = new JButton("<html>" + (char) ('A' + k) + ".&nbsp;&nbsp;" + q.options[k] + "</html>");
-            b.setHorizontalAlignment(SwingConstants.LEFT);
-            b.setFont(uiFont(Font.PLAIN, 13f));
+            JButton b = new AnswerButton((char) ('A' + k) + ". " + q.options[k]);    // an en space: RichText folds runs of spaces
             b.setFocusable(false);
             b.setAlignmentX(LEFT_ALIGNMENT);
-            b.setMaximumSize(new Dimension(Integer.MAX_VALUE, 400));
             b.setBorder(new EmptyBorder(9, 12, 9, 12));
             b.setBackground(new Color(38, 48, 74));
             b.setForeground(INK);
@@ -597,7 +618,8 @@ public final class LessonStudio extends JPanel {
             else if (q.tried[k]) { b.setBackground(BAD.darker()); b.setForeground(Color.WHITE); }
             b.addActionListener(_ -> {
                 if (q.solved) return;
-                if (pick == q.correct) { q.solved = true; markDone(stepIdx); } else q.tried[pick] = true;
+                if (q.firstTry == null) { q.firstTry = pick == q.correct; recordFirstTry(stepIdx, q.firstTry); }
+                if (pick == q.correct) { q.solved = true; markDone(stepIdx); } else { q.tried[pick] = true; q.lastWrong = pick; }
                 rebuildQuiz(s);
                 stepBar.repaint();
                 quizBox.revalidate();
@@ -612,8 +634,12 @@ public final class LessonStudio extends JPanel {
             RichText fb = new RichText();
             if (q.solved) fb.setBox(new Color(23, 58, 38), new Color(191, 245, 207), 10);
             else fb.setBox(new Color(62, 28, 28), new Color(255, 201, 201), 10);
-            fb.setMarkup(q.solved ? "**Correct!** " + q.explain
-                                  : "**Not quite.** Look at the scene again and try another answer.");
+            // The latest wrong pick says what it gets wrong; earlier ones stay marked red on their buttons.
+            int k = q.lastWrong;
+            String why = k >= 0 && q.why != null ? q.why[k] : null;
+            fb.setMarkup(q.solved ? (Boolean.TRUE.equals(q.firstTry) ? "**Correct, first try!** " : "**Correct!** ") + q.explain
+                       : why != null ? "**Not quite: " + (char) ('A' + k) + ".** " + why + " Try another answer."
+                       : "**Not quite.** Look at the scene again and try another answer.");
             quizBox.add(fb);
         }
         // "Reviews step 3: …", a link back to the step this check is about (when this course has it).
@@ -621,19 +647,67 @@ public final class LessonStudio extends JPanel {
         for (int k = 0; s.reviews != null && k < lesson.steps.size(); k++) if (lesson.steps.get(k).title.equals(s.reviews)) back = k;
         if (back >= 0) {
             final int target = back;
-            JLabel link = new JLabel("<html>Reviews step " + (back + 1) + ": " + s.reviews + "&nbsp;&nbsp;<u>go back</u></html>");
-            link.setFont(uiFont(Font.PLAIN, 12f));
-            link.setForeground(DIM);
-            link.setAlignmentX(LEFT_ALIGNMENT);
-            link.setBorder(new EmptyBorder(8, 2, 0, 0));
-            link.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-            link.addMouseListener(new MouseAdapter() {
-                @Override public void mouseClicked(MouseEvent e) { goStep(target); }
-                @Override public void mouseEntered(MouseEvent e) { link.setForeground(ACCENT); }
-                @Override public void mouseExited(MouseEvent e) { link.setForeground(DIM); }
-            });
-            quizBox.add(link);
+            quizBox.add(link("Reviews step " + (back + 1) + ": " + s.reviews + "&nbsp;&nbsp;<u>go back</u>", () -> goStep(target)));
         }
+    }
+
+    /** The tutor link under the step: a hint request once a check has a wrong pick, else an open question. */
+    private void rebuildTutor(Step s) {
+        tutorBox.removeAll();
+        if (askTutor == null) return;
+        boolean stuck = false;
+        if (s.quiz != null && !s.quiz.solved) for (boolean t : s.quiz.tried) stuck |= t;
+        tutorBox.add(Box.createVerticalStrut(6));
+        tutorBox.add(stuck ? tutorLink("Stuck? Ask the tutor for a hint",
+                                       "I'm stuck on this check. Can you give me a hint, without telling me the answer?")
+                           : tutorLink("Ask the tutor about this step", null));
+        tutorBox.revalidate();
+        tutorBox.repaint();
+    }
+
+    /**
+     * A check's answer. Its label is a {@link RichText}, which wraps to the button's width and is
+     * measured and painted with the same font metrics; an HTML label kept one unwrapped line's
+     * height, and its line breaks ran past the edge. Clicks on the label reach the button.
+     */
+    static final class AnswerButton extends JButton {
+        private final RichText label = new RichText(13f);
+        AnswerButton(String text) {
+            setLayout(new BorderLayout());
+            label.setMarkup(text);
+            add(label);
+            setForeground(getForeground());
+        }
+        @Override public void setForeground(Color c) {
+            super.setForeground(c);
+            if (label != null) label.setBox(null, c, 0);     // null while the look and feel sets it up
+        }
+        @Override public Dimension getPreferredSize() {
+            Insets in = getInsets();
+            return new Dimension(120, label.getPreferredSize().height + in.top + in.bottom);
+        }
+        @Override public Dimension getMaximumSize() { return new Dimension(Integer.MAX_VALUE, getPreferredSize().height); }
+    }
+
+    /** A dim text link under the narration or a check; it lights up under the mouse. */
+    private static JLabel link(String html, Runnable onClick) {
+        JLabel link = new JLabel("<html>" + html + "</html>");
+        link.setFont(uiFont(Font.PLAIN, 12f));
+        link.setForeground(DIM);
+        link.setAlignmentX(LEFT_ALIGNMENT);
+        link.setBorder(new EmptyBorder(8, 2, 0, 0));
+        link.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        link.addMouseListener(new MouseAdapter() {
+            @Override public void mouseClicked(MouseEvent e) { onClick.run(); }
+            @Override public void mouseEntered(MouseEvent e) { link.setForeground(ACCENT); }
+            @Override public void mouseExited(MouseEvent e) { link.setForeground(DIM); }
+        });
+        return link;
+    }
+
+    /** A link that opens the AI tutor (it sees this step), sending {@code message} if it isn't null. */
+    private JLabel tutorLink(String text, String message) {
+        return link("<u>" + text + "</u>", () -> askTutor.accept(message));
     }
 
     /**
@@ -689,10 +763,12 @@ public final class LessonStudio extends JPanel {
             b.append("CHECK-YOURSELF QUESTION: ").append(plainText(q.question).strip()).append('\n');
             for (int k = 0; k < q.options.length; k++)
                 b.append("  ").append((char) ('A' + k)).append(". ").append(plainText(q.options[k]).strip())
-                 .append(q.tried[k] ? "   (user tried this: wrong)" : "").append('\n');
+                 .append(q.tried[k] ? "   (user tried this: wrong" + (q.why != null ? "; the app told them: " + plainText(q.why[k]).strip() : "") + ")" : "")
+                 .append('\n');
             if (s.reviews != null) b.append("  This check reviews the step \"").append(s.reviews).append("\".\n");
             // The answer and its explanation are left out until the user solves it, so the assistant
             // cannot give them away however it is asked; it tutors from the narration instead.
+            if (q.firstTry != null) b.append("  Their first pick was ").append(q.firstTry ? "right" : "wrong").append(".\n");
             if (q.solved)
                 b.append("  Status: the user has answered it correctly. Answer: ").append((char) ('A' + q.correct)).append(". ")
                  .append(plainText(q.options[q.correct]).strip()).append(" - ").append(plainText(q.explain).strip()).append('\n');
@@ -795,10 +871,7 @@ public final class LessonStudio extends JPanel {
 
     private String progressKey(LessonDef L) { return courseCode() + "." + L.title; }
 
-    private Set<String> doneTitles(LessonDef L) {
-        String v = progress.get(progressKey(L), "");
-        return v.isEmpty() ? new LinkedHashSet<>() : new LinkedHashSet<>(Arrays.asList(v.split(java.util.regex.Pattern.quote(SEP))));
-    }
+    private Set<String> doneTitles(LessonDef L) { return titles(progressKey(L)); }
     /** How many of the lesson's steps are done. */
     int stepsDone(LessonDef L) {
         Set<String> d = doneTitles(L);
@@ -820,8 +893,45 @@ public final class LessonStudio extends JPanel {
         progress.save();
     }
 
+    // The checks answered right, or wrong, at the first pick on the latest run through the lesson.
+    private Set<String> titles(String key) {
+        String v = progress.get(key, "");
+        return v.isEmpty() ? new LinkedHashSet<>() : new LinkedHashSet<>(Arrays.asList(v.split(java.util.regex.Pattern.quote(SEP))));
+    }
+    private void store(String key, Set<String> titles) {
+        if (titles.isEmpty()) progress.remove(key); else progress.put(key, String.join(SEP, titles));
+    }
+    private String rightKey(LessonDef L) { return progressKey(L) + ".firstTryRight"; }
+    private String missedKey(LessonDef L) { return progressKey(L) + ".firstTryMissed"; }
+
+    private void recordFirstTry(int k, boolean right) {
+        if (lesson == null || !RECORD) return;
+        String t = lesson.steps.get(k).title;
+        Set<String> r = titles(rightKey(lesson)), m = titles(missedKey(lesson));
+        boolean changed = right ? (r.add(t) | m.remove(t)) : (m.add(t) | r.remove(t));    // both, not short-circuit
+        if (!changed) return;
+        store(rightKey(lesson), r);
+        store(missedKey(lesson), m);
+        progress.save();
+    }
+
+    /** {checks right at the first pick, checks answered} in this lesson (only the checks it still has). */
+    int[] firstTries(LessonDef L) {
+        Set<String> r = titles(rightKey(L)), m = titles(missedKey(L));
+        int right = 0, answered = 0;
+        for (Step s : L.steps) {
+            if (s.quiz == null) continue;
+            if (r.contains(s.title)) { right++; answered++; } else if (m.contains(s.title)) answered++;
+        }
+        return new int[]{right, answered};
+    }
+
     private void resetProgress() {
-        for (LessonDef L : lessons) progress.remove(progressKey(L));
+        for (LessonDef L : lessons) {
+            progress.remove(progressKey(L));
+            progress.remove(rightKey(L));
+            progress.remove(missedKey(L));
+        }
         progress.save();
         fillPicker();
     }
@@ -964,6 +1074,22 @@ public final class LessonStudio extends JPanel {
         }
         prog.setMaximumSize(new Dimension(Integer.MAX_VALUE, 20));
         list.add(prog);
+        int right = 0, answered = 0, checks = 0;
+        for (LessonDef L : lessons) {
+            int[] ft = firstTries(L);
+            right += ft[0];
+            answered += ft[1];
+            checks += L.quizCount();
+        }
+        if (answered > 0) {
+            JLabel first = new JLabel("Checks: " + right + " of " + answered + " right first time"
+                    + (checks > answered ? "  ·  " + (checks - answered) + " still to try" : ""));
+            first.setFont(uiFont(Font.PLAIN, 12f));
+            first.setForeground(DIM);
+            first.setBorder(new EmptyBorder(2, 0, 0, 16));
+            first.setToolTipText("The first answer you picked for each check, on your latest run through its lesson");
+            list.add(first);
+        }
         list.add(Box.createVerticalStrut(6));
         list.add(new CourseBar());
         list.add(Box.createVerticalStrut(16));
@@ -1021,7 +1147,9 @@ public final class LessonStudio extends JPanel {
         RichText bl = new RichText(13f);
         bl.setBox(null, new Color(160, 174, 200), 0);
         bl.setMarkup(L.blurb);
-        JLabel meta = new JLabel((L.steps.size() - L.quizCount()) + " interactive steps  ·  " + L.quizCount() + " checks");
+        int[] ft = firstTries(L);
+        JLabel meta = new JLabel((L.steps.size() - L.quizCount()) + " interactive steps  ·  " + L.quizCount() + " checks"
+                + (ft[1] > 0 ? "  ·  " + ft[0] + " of " + ft[1] + " right first time" : ""));
         meta.setFont(uiFont(Font.PLAIN, 12f));
         meta.setForeground(DIM);
         for (JComponent j : new JComponent[]{top, ti, su, bl, meta}) j.setAlignmentX(LEFT_ALIGNMENT);
@@ -1296,8 +1424,8 @@ public final class LessonStudio extends JPanel {
                 int ww = (int) (w - 6);
                 if (s.quiz != null) {
                     g.fillOval(x + ww / 2 - 5, y - 2, 10, 10);
-                    if (s.quiz.solved) {
-                        g.setColor(GOOD);
+                    if (s.quiz.solved) {                     // green: right first time; amber: got there
+                        g.setColor(Boolean.FALSE.equals(s.quiz.firstTry) ? ORANGE : GOOD);
                         g.fillOval(x + ww / 2 - 3, y, 6, 6);
                     }
                 } else {
@@ -2634,6 +2762,10 @@ public final class LessonStudio extends JPanel {
                       "At aphelion, the point farthest from the Sun",
                       "Halfway between perihelion and aphelion",
                       "Nowhere; it moves at a constant speed")
+                .why(null,
+                     "Look at the equal-time dots: where they bunch up, the planet covers little ground each day. Far from the Sun its pull is weakest.",
+                     "Watch the equal-time dots: their spacing changes steadily from one end of the orbit to the other, so the fastest point is at an end, not halfway.",
+                     "The equal-time dots are not evenly spaced, so the speed changes. Kepler's second law: equal areas in equal times.")
                 .scene((r, hud, t) -> draw(r, mercury, SPEED)));
 
             s.add(new Step("Check: a comet's closest approach", """
@@ -2651,6 +2783,10 @@ public final class LessonStudio extends JPanel {
                       "Perihelion is q = a(1 − e) = 10 × 0.1 = 1 AU, so it sweeps past Earth's orbit. "
                     + "Its aphelion is Q = a(1 + e) = 19 AU, out near Uranus.",
                       "19 AU", "10 AU", "9 AU", "1 AU")
+                .why("19 AU is a(1 + e), the aphelion: the comet's farthest point from the Sun.",
+                     "10 AU is the semi-major axis a, the average of the closest and farthest distances. The Sun sits at a focus, not at the centre.",
+                     "9 AU is a × e, the distance from the ellipse's centre to the Sun at its focus. Closest approach is measured from the Sun to the orbit.",
+                     null)
                 .scene((r, hud, t) -> {
                     draw(r, ghost, PATH | BODY_DOT);
                     hud.title("Comet", VIOLET);
@@ -2675,6 +2811,10 @@ public final class LessonStudio extends JPanel {
                       "The Sun is at the centre of Earth's orbit",
                       "Earth's orbit is very eccentric",
                       "Perihelion is the point farthest from the Sun")
+                .why(null,
+                     "If the Sun were at the centre, Earth would stay at one distance and there would be no perihelion at all. The Sun sits at a focus.",
+                     "Earth's orbit has e = 0.017: almost a circle, as the scene shows. And it's closest to the Sun in the middle of northern winter.",
+                     "Perihelion is the point closest to the Sun (peri means near); aphelion is the farthest.")
                 .scene((r, hud, t) -> {
                     draw(r, earth, PERI | APO | NUMBERS | RADIUS);
                     r.label(earth.at(0), "~ January 3", PERI_C, 11.5f, 0, 18);
@@ -3154,6 +3294,10 @@ public final class LessonStudio extends JPanel {
                       "Twice as far, the same power is spread over 2² = 4 times the area: "
                     + "1361 / 4 ≈ 340 W/m². Notice the green detector at 2 AU gets a quarter of the hits.",
                       "2722 W/m²", "680 W/m²", "340 W/m²", "1361 W/m²")
+                .why("Farther from the Sun means less sunlight on each square metre, not more.",
+                     "That halves the flux, as if it went as 1/d. The same power spreads over an area that grows as d².",
+                     null,
+                     "Flux drops with distance: the green detector at 2 AU catches fewer hits than one at 1 AU.")
                 .scene((r, hud, t) -> { photons(r); bundle(r); flashes(r, GREEN); }));
 
             s.add(new Step("Check: a bigger bubble", """
@@ -3169,6 +3313,10 @@ public final class LessonStudio extends JPanel {
                     + "absorbs it on the way, so the power through any closed surface around the Sun is "
                     + "L = 3.83 × 10²⁶ W, at any size and in any shape.",
                       "L / 4", "L / 2", "L, all of it", "4L")
+                .why("L/4 is how the flux on the bubble changes. But the bubble's area grows too: power = flux × area.",
+                     "Neither the area nor the flux changes by a factor of 2. Count the packets: does any packet leaving the Sun miss the bigger bubble?",
+                     null,
+                     "The area grows 4 times, but the flux on it falls. The bubble can't carry more power than the Sun gives off.")
                 .scene((r, hud, t) -> { photons(r); bubble(r); flashes(r, new Color(140, 230, 255)); }));
 
             s.add(new Step("Check: the Sun from Neptune", """
@@ -3182,6 +3330,10 @@ public final class LessonStudio extends JPanel {
                     + "as bright. The disc covers 30² = 900 times less solid angle, and that is why the flux at "
                     + "Neptune is 900 times lower.",
                       "900 times dimmer", "30 times dimmer", "Exactly the same", "Brighter, because it is smaller")
+                .why("900 times is what happens to the flux, all the Sun's light landing on a square metre. Intensity is the brightness of each bit of the Sun's disc.",
+                     "30 is just the ratio of the distances. Ask how the brightness of each bit of the disc depends on distance, apart from how big the disc looks.",
+                     null,
+                     "Being smaller doesn't concentrate the light: a smaller disc just covers less of the sky.")
                 .scene(this::intensityScene));
 
             for (Step st : s) {
@@ -3484,6 +3636,16 @@ public final class LessonStudio extends JPanel {
                         java.nio.file.Files.writeString(java.nio.file.Path.of(String.format("%s/L%d_step%02d_ai.txt", dir, li + 1, k + 1)),
                                 aiSnapshot.get());
                     } catch (Exception ex) { System.err.println(ex); }
+                }
+                // -Dsss.lessonshot.wrong=true: also shoot each check just after a wrong pick, with its feedback.
+                if (st.quiz != null && Boolean.getBoolean("sss.lessonshot.wrong")) {
+                    Quiz q = st.quiz;
+                    q.lastWrong = q.correct == 0 ? 1 : 0;
+                    q.tried[q.lastWrong] = true;
+                    q.firstTry = false;
+                    rebuildQuiz(st);
+                    shot(root, String.format("%s/L%d_step%02d_wrong.png", dir, li + 1, k + 1));
+                    q.reset();
                 }
                 if (st.quiz != null) { st.quiz.solved = true; rebuildQuiz(st); }
                 shot(root, String.format("%s/L%d_step%02d.png", dir, li + 1, k + 1));

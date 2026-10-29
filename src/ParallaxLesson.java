@@ -311,6 +311,10 @@ final class ParallaxLesson extends LessonKit {
                       "Twice as far, half the shift: 0.75″ / 2 ≈ 0.37″. The same 300-million-km baseline looks half "
                     + "as wide from twice as far away. (Sirius, at 8.6 light-years, really does shift 0.38″.)",
                       "1.5″", "0.75″", "About 0.37″", "About 0.19″")
+                .why("Farther away, the same baseline looks smaller, so the shift shrinks, not grows.",
+                     "0.75″ is α Centauri's own shift. A star twice as far sees the same baseline from farther away.",
+                     null,
+                     "That's a quarter, as if the shift went as 1/d². The same baseline seen from twice as far looks half as wide.")
                 .scene((r, hud, t) -> {
                     draw3d(r, true);
                     hud.inset("α Centauri A, true scale", 230, 230, (g, b) -> ellipseInset(g, b, 0.9, true));
@@ -331,6 +335,10 @@ final class ParallaxLesson extends LessonKit {
                     + "then imagined. The shift was finally measured in 1838, by telescope.",
                       "Earth doesn't move around the Sun", "The stars are much farther away than Tycho thought",
                       "The stars move along with Earth", "Parallax only works for planets")
+                .why("That's what Tycho concluded, but Earth does go around the Sun: you followed its real orbit in this lesson. What else could make a shift too small to see?",
+                     null,
+                     "Nothing ties the stars to Earth: they're distant suns, and they'd all have to swing in step with our orbit. Think about what makes a parallax shift small.",
+                     "Parallax works for anything seen from two places; the shift just gets smaller the farther away the object is.")
                 .scene((r, hud, t) -> {
                     draw3d(r, true);
                     hud.title("The numbers", PINK);
@@ -440,6 +448,10 @@ final class ParallaxLesson extends LessonKit {
                 .quiz("What is its parallax?", 1,
                       "p = 1 / d = 1 / 25 = 0.04″ = 40 mas: about the width of a human hair seen from 300 m.",
                       "25″", "0.04″", "0.4″", "4 mas")
+                .why("Parallax goes down as distance goes up: p = 1 / d, not p = d.",
+                     null,
+                     "Check the decimal point when you work out 1 / 25.",
+                     "4 mas is 0.004″. Check 1 / 25, and remember 1″ = 1000 mas.")
                 .scene((r, hud, t) -> {
                     draw3d(r, true);
                     hud.title("For comparison", PINK);
@@ -458,6 +470,10 @@ final class ParallaxLesson extends LessonKit {
                     + "T ≈ 2.16 × 5772 K ≈ 12,500 K: a hot, blue-white supergiant. (The parallax isn't needed "
                     + "here; it gives the distance, 1 / 0.003235 = 309 pc.)",
                       "About 12,500 K", "About 5,800 K", "About 3,500 K", "About 25,000 K")
+                .why(null,
+                     "5,800 K is the Sun's temperature. Rigel's L / R², in solar units, isn't 1.",
+                     "Rigel gives off 120,000 times the Sun's light from 74 times its radius, so each square metre gives more than the Sun's: it's hotter, not cooler.",
+                     "Too hot: check you took the fourth root of L / R², since L = 4πR²σT⁴.")
                 .scene((r, hud, t) -> draw3d(r, true)));
 
         s.add(step("Check: Rigel's absolute magnitude", """
@@ -470,6 +486,10 @@ final class ParallaxLesson extends LessonKit {
                       "M = M(Sun) − 2.5 log₁₀(L / L(Sun)) = 4.74 − 2.5 × log₁₀(120,000) = 4.74 − 2.5 × 5.08 = −8.0. "
                     + "Its flux at Earth is L / 4πd² = 4.6 × 10³¹ W / 4π(9.5 × 10¹⁸ m)² ≈ 4 × 10⁻⁸ W/m².",
                       "About +4.7", "About −8.0", "About −12.7", "About −2.5")
+                .why("+4.74 is the Sun's absolute magnitude. Rigel is 120,000 times more luminous, so it is many magnitudes brighter.",
+                     null,
+                     "−12.7 is just −2.5 log₁₀(L / L(Sun)). The magnitude is counted from the Sun's own +4.74.",
+                     "A star at −2.5 would be only about 800 times as luminous as the Sun. Rigel is 120,000 times.")
                 .scene((r, hud, t) -> draw3d(r, true)));
 
         return new LessonStudio.LessonDef("Intermediate", "Measuring Distance",

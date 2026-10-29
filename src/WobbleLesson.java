@@ -420,6 +420,10 @@ final class WobbleLesson extends LessonKit {
                     + "heavier star moves slower. M(A) / M(B) = K(B) / K(A) = 60 / 30 = 2. Inclination does not "
                     + "matter for the ratio, since sin i cancels.",
                       "Star A, twice as massive", "Star B, twice as massive", "Star A, four times as massive", "They are equal")
+                .why(null,
+                     "The heavier star sits closer to the centre of mass and moves more slowly, like the heavier child on a seesaw. Which star swings by less?",
+                     "The balance is M(A) v(A) = M(B) v(B): the speeds enter as a plain ratio, not squared.",
+                     "Equal masses would swing by equal amounts, but these curves swing by ±30 and ±60 km/s.")
                 .scene((r, hud, t) -> {
                     binaryScene(r, t, 30, 60, false);
                     hud.inset("Radial velocities", 260, 180, (g, b) -> binaryInset(g, b, 30, 60, 0));
@@ -436,6 +440,10 @@ final class WobbleLesson extends LessonKit {
                     + "centre of mass (the systemic velocity), added to both orbital curves.",
                       "One star is more massive", "The orbit is eccentric", "The whole system is moving away from us",
                       "The orbit is tilted to our line of sight")
+                .why("Unequal masses give the two curves different sizes. They don't move the centre both curves swing about.",
+                     "An eccentric orbit makes the curves lopsided instead of sine waves, and would shift the two stars' curves in opposite directions. Here both swing about the same +20 km/s.",
+                     null,
+                     "A tilt scales both curves by sin i, making them smaller. It doesn't move their centre.")
                 .scene((r, hud, t) -> {
                     binaryScene(r, t, 30, 45, false);
                     hud.inset("Radial velocities", 260, 180, (g, b) -> binaryInset(g, b, 30, 45, 20));
@@ -453,6 +461,10 @@ final class WobbleLesson extends LessonKit {
                       "The orbit's size is a = 0.3″ × 10 pc = 3 AU (angle in arcseconds times distance in parsecs "
                     + "gives AU). Kepler III in solar units: M = a³ / P² = 27 / 9 = 3 solar masses.",
                       "1 solar mass", "3 solar masses", "9 solar masses", "27 solar masses")
+                .why("First turn the angle into a size: a in AU = angle in arcseconds × distance in parsecs. Then use M = a³ / P².",
+                     null,
+                     "Check Kepler's third law, M = a³ / P²: is the period squared?",
+                     "27 is a³ on its own. Kepler's third law divides by the period squared: M = a³ / P².")
                 .scene((r, hud, t) -> binaryScene(r, t, 1, 0.08, true)));
 
         return new LessonStudio.LessonDef("Advanced", "The Sun Wobbles Too",
