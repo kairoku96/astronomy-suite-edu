@@ -55,6 +55,7 @@ The wrapper needs no local Gradle install and auto-provisions a matching JDK:
 ./gradlew run                 # build + run (GUI)
 ./gradlew run -Pgpu           # GPU sphere shader on from the start
 ./gradlew run -Pshot=out/dir  # render the head-less showcase PNGs, then exit
+./gradlew run -Pbench         # time typical views (update + paint per frame), then exit
 ./gradlew run -Ppitch=30      # start with the view tilted 30 deg off top-down
 ./gradlew run -Pyaw=45        # start rotated 45 deg in azimuth
 ```
@@ -797,6 +798,7 @@ src/LessonStudio.java            lessons: docked panel, 3-D stage, software 3-D 
 src/PythonKernel.java            the Python process behind lesson code cells (harness, checks, JSON)
 src/CodeCell.java                one fill-in-the-blank Python cell of a lesson step
 src/GLSphereRenderer.java        GPU sphere shader for textured planets
+src/SphereRaster.java            screen-aligned body rendering: visible window, mip-mapped maps, fast trig
 src/tools/ScreenGrab.java        screenshot helper
 src/tools/FetchMissions.java     downloads + compresses spacecraft tracks from JPL Horizons
 src/tools/FetchElpMpp02.java     downloads + packs the ELP/MPP02 lunar series

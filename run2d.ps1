@@ -10,7 +10,7 @@
 #         ./run2d.ps1 -Gpu            run with the GPU sphere shader on from the start
 #         ./run2d.ps1 -Shot out\dir   render the head-less showcase PNGs and exit
 #         ./run2d.ps1 -Shot out\dir -Gpu    ... with the GPU path (compare vs CPU)
-#         ./run2d.ps1 -Bench          time zoomed-Earth paints (add -Gpu for the GPU path)
+#         ./run2d.ps1 -Bench          time typical views, update + paint per frame (add -Gpu for the GPU path)
 #         ./run2d.ps1 -Pitch 30       start with the view tilted 30 deg off top-down
 #
 # In-app view tilt (reveals orbital inclination + out-of-plane oscillation): drag the mouse
