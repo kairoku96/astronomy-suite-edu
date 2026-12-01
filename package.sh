@@ -14,7 +14,7 @@
 #   JOGL_DIR             folder with jogl-all.jar + jogl-all-natives-<platform>.jar
 #   GLUEGEN_DIR          folder with gluegen-rt.jar + gluegen-rt-natives-<platform>.jar
 #                        (default for both: build/jogamp, downloaded from jogamp.org (v2.6.0) if missing)
-#   APP_VERSION          bundle version, numbers only, first one > 0 (default 1.0.1)
+#   APP_VERSION          bundle version, numbers only, first one > 0 (default 1.1.0)
 #   APP_ID               bundle identifier (default io.github.kairoku96.orrerium)
 #   MAC_SIGN_IDENTITY    "Developer ID Application: Name (TEAMID)": sign the app and the .dmg with
 #                        the hardened runtime. Unset: ad-hoc signature (Gatekeeper will warn, see README).
@@ -24,7 +24,7 @@
 set -eo pipefail
 
 APP_NAME="Orrerium"
-APP_VERSION="${APP_VERSION:-1.0.1}"
+APP_VERSION="${APP_VERSION:-1.1.0}"
 APP_ID="${APP_ID:-io.github.kairoku96.orrerium}"
 VENDOR="Ethan Lin"
 MAIN_CLASS="SolarSystemSimulation"

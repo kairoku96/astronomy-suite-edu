@@ -61,7 +61,7 @@ jobs:
 
       - name: Version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="1.0.1"; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="1.1.0"; fi
           echo "APP_VERSION=$v" >> "$GITHUB_ENV"
 
       - name: Import signing certificate
@@ -120,7 +120,7 @@ jobs:
 
       - name: Version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="1.0.1"; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="1.1.0"; fi
           echo "APP_VERSION=$v" >> "$GITHUB_ENV"
 
       # Put WiX on the PATH: the preinstalled 3.x if there is one, else WiX 5 as a .NET tool with
