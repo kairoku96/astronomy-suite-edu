@@ -92,9 +92,10 @@ jobs:
           spctl --assess --type execute -vv "$app" || echo "(not accepted by Gatekeeper: expected for an unsigned build)"
           du -sh "$app" build/package/dist/*.dmg
 
+      # One artifact per installer, named after the file (Orrerium-<version>-MacOS-AppleSilicon).
       - uses: actions/upload-artifact@v4
         with:
-          name: orrerium-macos-${{ runner.arch }}
+          name: Orrerium-${{ env.APP_VERSION }}-MacOS-${{ runner.arch == 'ARM64' && 'AppleSilicon' || 'Intel' }}
           path: build/package/dist/*.dmg
           if-no-files-found: error
 
@@ -142,10 +143,15 @@ jobs:
       - name: Package
         run: ./package.sh
 
+      # One artifact per installer, named after the file.
       - uses: actions/upload-artifact@v4
         with:
-          name: orrerium-windows-x64
-          path: |
-            build/package/dist/*.exe
-            build/package/dist/*.zip
+          name: Orrerium-${{ env.APP_VERSION }}-setup
+          path: build/package/dist/*.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Orrerium-${{ env.APP_VERSION }}-windows-x64
+          path: build/package/dist/*.zip
           if-no-files-found: error
