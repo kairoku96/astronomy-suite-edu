@@ -1050,33 +1050,6 @@ public class SolarSystemSimulation extends JPanel
             4.697e5, 8.16e5, 1.163e6
     };
 
-    /**
-     * Atmospheric limb-glow tint per body (RGB). {@code null} = airless (no glow).
-     * The shell is drawn as a thin, day-side-brightened scattering halo around the
-     * limb; {@link #ATMO_STRENGTH} sets peak opacity and {@link #ATMO_HEIGHT} the
-     * scale height (in planet radii) that controls how far it bleeds past the edge.
-     */
-    private static final int[][] ATMO_RGB = {
-            null,                    // Mercury  – airless
-            {255, 244, 210},         // Venus    – thick, pale sulphuric haze
-            {150, 205, 255},         // Earth    – blue Rayleigh sky
-            {235, 150, 110},         // Mars     – thin, dusty pink
-            {255, 226, 180},         // Jupiter  – warm ammonia bands
-            {240, 224, 178},         // Saturn   – pale gold
-            {180, 236, 240},         // Uranus   – cyan methane
-            {120, 165, 255},         // Neptune  – deep blue methane
-            {220, 212, 205},         // Pluto    – very thin N2 haze
-            null, null, null         // Ceres, Haumea, Eris – airless/none
-    };
-    /** Peak opacity of each body's atmospheric halo (0 = none). */
-    private static final double[] ATMO_STRENGTH = {
-            0.0, 0.85, 0.80, 0.38, 0.48, 0.42, 0.55, 0.62, 0.16, 0.0, 0.0, 0.0
-    };
-    /** Atmospheric scale height as a fraction of planet radius (halo bleed distance). */
-    private static final double[] ATMO_HEIGHT = {
-            0.0, 0.11, 0.060, 0.045, 0.050, 0.048, 0.052, 0.052, 0.030, 0.0, 0.0, 0.0
-    };
-
     /** Sun's radius (m) */
     private static final double SUN_RADIUS_M = 6.9634e8;
 
@@ -2202,11 +2175,8 @@ public class SolarSystemSimulation extends JPanel
             // In a lesson the planets are the demonstration, so never let one shrink below a few
             // pixels (at orbit scale a true-size planet is far smaller than a pixel).
             if (lessonActive()) pr = Math.max(pr, i == EARTH_INDEX ? 6.0 : 5.0);
-            // Sun→planet light: exact view-frame direction for the sphere/eclipse geometry,
-            // and a screen-space direction for the flat atmosphere-limb glow.
+            // Sun→planet light: exact view-frame direction for the sphere, eclipse and atmosphere.
             double[] pL = viewLight(worldX, worldY, worldZ);
-            double[] pLightDir = worldDirToScreen(sunBarycenterX - worldX, sunBarycenterY - worldY, -worldZ);
-            double pLightDx = pLightDir[0], pLightDy = pLightDir[1];
             // Sun's angular radius (radians) as seen from this planet, from its true heliocentric
             // distance. This is what sizes an eclipse: the Moon's umbra shrinks to a thin track
             // because the Moon and Sun subtend almost the same angle from Earth.
@@ -2318,12 +2288,9 @@ public class SolarSystemSimulation extends JPanel
                 if (pOccN == 0) pOcc = null;
             }
 
-            // Atmospheric limb glow, layered on top of the body so it haloes the rim. It is
-            // composited into the body's own raster when the body is drawn as a sphere (one pass,
-            // one blit), and drawn on its own otherwise.
-            Halo halo = (showAtmosphere && shadingEnabled && pr > 2 && i < ATMO_RGB.length && ATMO_RGB[i] != null)
-                    ? new Halo(ATMO_RGB[i], ATMO_STRENGTH[i], ATMO_HEIGHT[i], pLightDx, pLightDy) : null;
-            boolean haloDone = false;
+            // The planet's atmosphere (Rayleigh and aerosol scattering, see Atmosphere), shaded
+            // with the body in the same pass.
+            Atmosphere atmo = showAtmosphere && shadingEnabled && pr > 2 ? Atmosphere.forPlanet(i) : null;
 
             String texKey = NAMES[i].toLowerCase();
             boolean textured = false;
@@ -2338,9 +2305,8 @@ public class SolarSystemSimulation extends JPanel
                     double spin = planetSpin(i);
                     textured = drawTexturedSphere(g2, texKey, px, py, pr,
                             planetPole(i), spin,
-                            !shadingEnabled, pL[0], pL[1], pL[2], pOcc, pOccN, sunAngR, halo,
+                            !shadingEnabled, pL[0], pL[1], pL[2], pOcc, pOccN, sunAngR, atmo,
                             REGOLITH[i], null);
-                    haloDone = textured;
                 }
             }
             if (!textured) {
@@ -2355,17 +2321,14 @@ public class SolarSystemSimulation extends JPanel
                     String flatKey = ensureFlatTexture(COLORS[i].getRGB());
                     flatShaded = drawTexturedSphere(g2, flatKey, px, py, pr,
                             planetPole(i), planetSpin(i),
-                            false, pL[0], pL[1], pL[2], pOcc, pOccN, sunAngR, halo,
+                            false, pL[0], pL[1], pL[2], pOcc, pOccN, sunAngR, atmo,
                             REGOLITH[i], null);
-                    haloDone = flatShaded;
                 }
                 if (!flatShaded) {
                     g2.setColor(COLORS[i]);
                     g2.fill(planetEllipse);
                 }
             }
-
-            if (halo != null && !haloDone) drawAtmosphere(g2, px, py, pr, halo);
 
             // Light-time view: a hollow marker where the body really is now, joined to where it
             // is seen — the gap is how far it moved while its light was on the way to Earth.
@@ -4878,21 +4841,6 @@ public class SolarSystemSimulation extends JPanel
     }
 
     /**
-     * Screen-space direction (dx, dy; y down) of a WORLD direction, rotated by the
-     * view yaw+pitch but WITHOUT the perspective divide. Used for lighting: the Sun
-     * can sit behind the camera when zoomed in on a body, which would garble a
-     * direction taken from projected positions, but a pure rotation of the true
-     * world Sun→body vector is always valid. Magnitude is irrelevant (the shader
-     * normalises), so only the orientation matters.
-     */
-    private double[] worldDirToScreen(double wx, double wy, double wz) {
-        double xv = -(wx * viewCosY - wy * viewSinY);
-        double yr = wx * viewSinY + wy * viewCosY;
-        double screenDown = yr * viewCosP - wz * viewSinP;
-        return new double[]{xv, screenDown};
-    }
-
-    /**
      * Project a world point to screen x (px). Needs Z because the perspective divide uses depth.
      *
      * <p>Screen right is {@code −(dx·cos yaw − dy·sin yaw)}: with screen up along −world-y at zero
@@ -4984,6 +4932,25 @@ public class SolarSystemSimulation extends JPanel
         return loadTextureFile(key, key + "_diffuse.jpg");
     }
 
+    /**
+     * The city-lights map is a picture of the lights over a dim blue Earth (ocean near (0, 0, 28),
+     * land near (28, 23, 63)); only the lights glow at night, so that backdrop is taken out: each
+     * texel keeps the light above a floor of code 34 in its dimmer warm channel, with blue held to
+     * no more than green (city light is warm).
+     */
+    static void keepOnlyCityLights(int[] px) {
+        float[] D = LinearLight.DECODE;
+        double floor = D[34];
+        for (int i = 0; i < px.length; i++) {
+            int p = px[i];
+            double r = D[(p >> 16) & 0xFF], g = D[(p >> 8) & 0xFF], b = D[p & 0xFF];
+            double m = Math.min(r, g);
+            double w = m > floor ? (m - floor) / m : 0;
+            px[i] = (p & 0xFF000000) | (LinearLight.toCode(r * w) << 16) | (LinearLight.toCode(g * w) << 8)
+                    | LinearLight.toCode(Math.min(b, g) * w);
+        }
+    }
+
     /** Flat surface colour for moons that have no texture map (a neutral rock grey). */
     private static final int MOON_FLAT_RGB = 0xFFB5B0A8;
 
@@ -5031,7 +4998,9 @@ public class SolarSystemSimulation extends JPanel
                 img = small;
             }
             int w = img.getWidth(), h = img.getHeight();
-            texPixels.put(cacheKey, img.getRGB(0, 0, w, h, null, 0, w));
+            int[] px = img.getRGB(0, 0, w, h, null, 0, w);
+            if (cacheKey.equals("earth_night")) keepOnlyCityLights(px);
+            texPixels.put(cacheKey, px);
             texSize.put(cacheKey, new int[]{w, h});
             return true;
         } catch (Exception e) {
@@ -5281,15 +5250,15 @@ public class SolarSystemSimulation extends JPanel
     }
 
     /**
-     * As above, with the body's atmospheric glow ({@code halo}, or null) composited over it in the
-     * same raster, its surface's photometry ({@code regolith}: lunar-Lambert for airless dusty
+     * As above, with the body's atmosphere ({@code atmo}, or null: see {@link Atmosphere}) shaded
+     * with it in the same pass, its surface's photometry ({@code regolith}: lunar-Lambert for airless dusty
      * surfaces, else Lambert) and the light reflected onto it by its planet ({@code shine}, see
      * {@link #planetshine}, or null).
      */
     private boolean drawTexturedSphere(Graphics2D g2, String key, double px, double py,
                                        double pr, double[] pole, double spin,
                                        boolean emissive, double lx0, double ly0, double lz0,
-                                       double[] occ, int occN, double sunAlpha, Halo halo,
+                                       double[] occ, int occN, double sunAlpha, Atmosphere atmo,
                                        boolean regolith, double[] shine) {
         if (!loadTexture(key)) return false;
         int R = (int) Math.ceil(pr);
@@ -5298,7 +5267,8 @@ public class SolarSystemSimulation extends JPanel
         // The body is shaded straight onto the screen's pixel grid, over only the part of its
         // disc (and glow) that is on screen — in device pixels, so HiDPI displays get their full
         // detail. A body wholly off screen is culled here, before anything is shaded.
-        double half = pr * (halo != null ? halo.ext : 1.0);
+        if (emissive) atmo = null;
+        double half = atmo != null ? pr * (1 + atmo.top) + 1.5 : pr;
         SphereRaster.Window win = SphereRaster.window(g2, px, py, half, half, getWidth(), getHeight());
         if (win == null) return true;
         double radX = pr * win.sx, radY = pr * win.sy;            // disc radius, device pixels
@@ -5333,6 +5303,10 @@ public class SolarSystemSimulation extends JPanel
         if (hln > 1e-9) { hlx /= hln; hly /= hln; hlz /= hln; }
 
         double[] fr = bodyFrame(pole);
+        // The Sun's direction on screen in the disc's axes (x right, y up), for the atmosphere's
+        // per-pixel angle from it.
+        double lsn = Math.hypot(L[0], L[1]);
+        double lsx = lsn > 1e-12 ? L[0] / lsn : 1, lsy = lsn > 1e-12 ? L[1] / lsn : 0;
 
         // --- GPU: queue the same sphere (body frame, light, spin, Earth layers, eclipse
         // occluders) for this frame's GPU pass, at full device resolution, and clear its disc
@@ -5365,9 +5339,13 @@ public class SolarSystemSimulation extends JPanel
                 s.cloudRGB = t.px(); s.cloudW = t.w(); s.cloudH = t.h(); s.cloudLod = lod(t, radDev);
             }
             s.occ = doShadows ? occ : null; s.occN = doShadows ? occN : 0; s.sunAlpha = sunAlpha;
+            if (atmo != null) {
+                s.atmo = atmo.slice(L[2], sunAlpha, 1 / radDev);
+                s.atmoKey = atmo.name; s.lsx = lsx; s.lsy = lsy;
+            }
             gpuFrame.gl().sphere(s);
-            if (halo != null) gpuFrame.gl().halo(win.x0, win.y0, win.w, win.h, win.cx, win.cy, radX, radY, halo);
-            clearFromOverlay(win.cx, win.cy, radX, radY);
+            double clearR = atmo != null ? 1 + atmo.top : 1;
+            clearFromOverlay(win.cx, win.cy, radX * clearR, radY * clearR);
             return true;
         }
 
@@ -5388,11 +5366,8 @@ public class SolarSystemSimulation extends JPanel
             if (clouds != null) { sh.cloudTex = clouds.px(); sh.cTw = clouds.w(); sh.cTh = clouds.h(); }
             sh.cloudSpin = cloudSpin;
             if (night != null) { sh.nightTex = night.px(); sh.nTw = night.w(); sh.nTh = night.h(); }
+            if (atmo != null) { sh.atmo = atmo.slice(L[2], sunAlpha, 1 / rad); sh.lsx = lsx; sh.lsy = lsy; }
             parallelRows(0, win.rh, win.rw, sh::rows);
-        }
-        if (halo != null) {
-            double ihx = 1.0 / radX, ihy = 1.0 / radY;
-            parallelRows(0, win.rh, win.rw / 4, (a, b) -> halo.rows(out, stride, win, ihx, ihy, rad, a, b));
         }
 
         SphereRaster.blit(g2, win);
@@ -5462,6 +5437,7 @@ public class SolarSystemSimulation extends JPanel
             Runnable store = () -> {
                 texHiPending.remove(key);
                 if (!ok) { texHiFile.remove(key); return; }
+                if (key.equals("earth_night")) keepOnlyCityLights(px[0]);
                 texHi.put(key, new TexLevel(px[0], wh[0], wh[1]));
                 while (texHi.size() > TEX_HI_KEEP) {
                     Iterator<String> it = texHi.keySet().iterator();
@@ -5498,12 +5474,17 @@ public class SolarSystemSimulation extends JPanel
         boolean earthLike, oceanGlint; double hlx, hly, hlz;
         int[] cloudTex; int cTw, cTh; double cloudSpin;
         int[] nightTex; int nTw, nTh;
+        Atmosphere.Slice atmo; double lsx, lsy;   // the atmosphere's table (or null), the Sun's screen direction
 
         void rows(int y0, int y1) {
             final double cx = win.cx, cy = win.cy;
-            final double[] np = new double[3];
+            final double[] np = new double[3], gr = new double[4], sky = new double[4];
+            final double[] ts = new double[4], es = new double[4];
+            final boolean air = atmo != null;
             final double inner = rad > 0.5 ? (1 - 0.5 / rad) * (1 - 0.5 / rad) : 0;   // fully covered inside this r²
-            final double outer = (1 + 0.5 / rad) * (1 + 0.5 / rad);                     // nothing covered outside this r²
+            final double outer = air ? (1 + atmo.topF) * (1 + atmo.topF)               // nothing drawn outside this r²
+                                     : (1 + 0.5 / rad) * (1 + 0.5 / rad);
+            final float[] DEC = LinearLight.DECODE;
             for (int iy = y0; iy < y1; iy++) {
                 final int rowBase = iy * stride;
                 final double ny0 = -(win.py(iy) - cy) * invRy;
@@ -5511,91 +5492,126 @@ public class SolarSystemSimulation extends JPanel
                     int p = rowBase + ix;
                     double nx = (win.px(ix) - cx) * invRx, ny = ny0;
                     double rr = nx * nx + ny * ny;
-                    if (rr >= outer) { out[p] = 0; continue; }          // outside the disc -> transparent
-                    int alpha = 255;
+                    if (rr >= outer) { out[p] = 0; continue; }          // outside the disc (and air) -> transparent
+                    // What the surface contributes to the pixel per channel (its coverage, times the
+                    // air's transmittance over it), the pixel's opacity, and the sky's own light.
+                    double fr, fg, fb, opacity, sr0 = 0, sg0 = 0, sb0 = 0, b = 0;
                     double nz;
-                    if (rr <= inner) {
+                    if (air) {
+                        b = Math.sqrt(rr);
+                        nz = b < 1 ? Math.sqrt(1.0 - rr) : 0;
+                        atmo.air(b, nz, nx * lsx + ny * lsy, Math.abs(nx * lsy - ny * lsx), gr, sky);
+                        fr = gr[0]; fg = gr[1]; fb = gr[2]; opacity = gr[3];
+                        sr0 = sky[0]; sg0 = sky[1]; sb0 = sky[2];
+                        if (b > 1) { nx /= b; ny /= b; }
+                    } else if (rr <= inner) {
                         nz = Math.sqrt(1.0 - rr);
+                        fr = fg = fb = opacity = 1;
                     } else {                                             // the limb: partial coverage
                         double r = Math.sqrt(rr);
                         double cov = (1 - r) * rad + 0.5;
                         if (cov <= 0) { out[p] = 0; continue; }
-                        alpha = cov >= 1 ? 255 : (int) (cov * 255 + 0.5);
+                        if (cov > 1) cov = 1;
+                        fr = fg = fb = opacity = cov;
                         if (r > 1) { nx /= r; ny /= r; nz = 0; } else nz = Math.sqrt(1.0 - rr);
                     }
-                    double lat = SphereRaster.asin(nx * pX + ny * pY + nz * pZ);
-                    double lon = SphereRaster.atan2(nx * bX + ny * bY + nz * bZ, nx * aX + ny * aY + nz * aZ);
-                    // Frame longitude increases eastward (right-handed about the pole); the prime meridian
-                    // sits at frame longitude `spin`, and Greenwich is the map's centre column.
-                    double u = 0.5 + (lon - spin) * INV_2PI;
-                    u -= Math.floor(u);
-                    double v = 0.5 - lat / Math.PI;
-                    int rgb = SphereRaster.bilinear(tex, tw, th, u, v);
-                    int a24 = alpha << 24;
-                    if (emissive) {
-                        out[p] = a24 | (sunLimb ? LinearLight.scaleRGB(rgb, LinearLight.sunLimb(nz)) : rgb);
-                        continue;
-                    }
+                    double lr = 0, lg = 0, lb = 0, ecl = 1;
+                    if (fr > 0 || fg > 0 || fb > 0) {
+                        double lat = SphereRaster.asin(nx * pX + ny * pY + nz * pZ);
+                        double lon = SphereRaster.atan2(nx * bX + ny * bY + nz * bZ, nx * aX + ny * aY + nz * aZ);
+                        // Frame longitude increases eastward (right-handed about the pole); the prime meridian
+                        // sits at frame longitude `spin`, and Greenwich is the map's centre column.
+                        double u = 0.5 + (lon - spin) * INV_2PI;
+                        u -= Math.floor(u);
+                        double v = 0.5 - lat / Math.PI;
+                        int rgb = SphereRaster.bilinear(tex, tw, th, u, v);
+                        int sr = (rgb >> 16) & 0xFF, sg = (rgb >> 8) & 0xFF, sb = rgb & 0xFF;
+                        if (emissive) {
+                            double k = sunLimb ? LinearLight.sunLimb(nz) : 1;
+                            lr = DEC[sr] * k; lg = DEC[sg] * k; lb = DEC[sb] * k;
+                        } else {
+                            // Linear light (see LinearLight): the map's codes decode to reflectance, the
+                            // surface's photometric function weighs the sunlight, and the cast shadow takes
+                            // the share of the Sun's disc the occluder hides (exact geometry). The shadow
+                            // dims sunlight only: planetshine and city lights carry on inside it.
+                            double d = nx * lx + ny * ly + nz * lz;
+                            double sun = LinearLight.photometric(Math.max(d, 0), nz, lunarL);
+                            ecl = doShadows && sun > 0 ? eclipseFactor(nx, ny, nz, lx, ly, lz, occ, occN, sunAlpha) : 1;
+                            sun *= ecl;
+                            // Through air the direct sunlight is dimmed and reddened along its slant path,
+                            // and the sky adds diffuse light (the atmosphere's surface rows).
+                            double tr = 1, tg = 1, tb = 1, kr = sun, kg = sun, kb = sun;
+                            if (air) {
+                                atmo.surface(d, ts, es);
+                                tr = ts[0]; tg = ts[1]; tb = ts[2];
+                                kr = sun * tr + es[0] * ecl; kg = sun * tg + es[1] * ecl; kb = sun * tb + es[2] * ecl;
+                            }
+                            if (shine != null) {
+                                double f = LinearLight.photometric(nx * shine[0] + ny * shine[1] + nz * shine[2], nz, shineL);
+                                kr += shine[3] * f; kg += shine[4] * f; kb += shine[5] * f;
+                            }
+                            if (!earthLike) {
+                                lr = DEC[sr] * kr; lg = DEC[sg] * kg; lb = DEC[sb] * kb;
+                            } else {
+                                // --- Earth: clouds over surface, then light, then glint + night lights ---
+                                double cr = DEC[sr], cg = DEC[sg], cb = DEC[sb];
+                                double cloud = 0;
+                                if (cloudTex != null) {
+                                    double cu = 0.5 + (lon - cloudSpin) * INV_2PI; cu -= Math.floor(cu);   // same mapping as the surface
+                                    int cp = SphereRaster.bilinear(cloudTex, cTw, cTh, cu, v);
+                                    // The cloud map is a photo of white cloud over black: its linear value is the
+                                    // cover (less the faint haze floor).
+                                    cloud = (DEC[(cp >> 16) & 0xFF] + DEC[(cp >> 8) & 0xFF] + DEC[cp & 0xFF]) / 3.0;
+                                    cloud = clamp01((cloud - CLOUD_FLOOR) / (1 - CLOUD_FLOOR));
+                                    cr += (1 - cr) * cloud; cg += (1 - cg) * cloud; cb += (1 - cb) * cloud;
+                                }
+                                lr = cr * kr; lg = cg * kg; lb = cb * kb;
 
-                    // Linear light (see LinearLight): the map's codes decode to reflectance, the
-                    // surface's photometric function weighs the sunlight, and the cast shadow takes the
-                    // share of the Sun's disc the occluder hides (exact geometry). The shadow dims
-                    // direct sunlight only: planetshine and city lights carry on inside it.
-                    double d = nx * lx + ny * ly + nz * lz;
-                    if (d < 0) d = 0;
-                    double sun = LinearLight.photometric(d, nz, lunarL);
-                    double ecl = doShadows && sun > 0 ? eclipseFactor(nx, ny, nz, lx, ly, lz, occ, occN, sunAlpha) : 1;
-                    sun *= ecl;
-                    double kr = sun, kg = sun, kb = sun;
-                    if (shine != null) {
-                        double f = LinearLight.photometric(nx * shine[0] + ny * shine[1] + nz * shine[2], nz, shineL);
-                        kr += shine[3] * f; kg += shine[4] * f; kb += shine[5] * f;
-                    }
-                    float[] DEC = LinearLight.DECODE;
-                    int sr = (rgb >> 16) & 0xFF, sg = (rgb >> 8) & 0xFF, sb = rgb & 0xFF;
-
-                    if (!earthLike) {
-                        out[p] = a24 | LinearLight.encodeRGB(DEC[sr] * kr, DEC[sg] * kg, DEC[sb] * kb);
-                        continue;
-                    }
-
-                    // --- Earth: clouds over surface, then light, then glint + night lights ---
-                    double cr = DEC[sr], cg = DEC[sg], cb = DEC[sb];
-                    double cloud = 0;
-                    if (cloudTex != null) {
-                        double cu = 0.5 + (lon - cloudSpin) * INV_2PI; cu -= Math.floor(cu);   // same mapping as the surface
-                        int cp = SphereRaster.bilinear(cloudTex, cTw, cTh, cu, v);
-                        // The cloud map is a photo of white cloud over black: its linear value is the
-                        // cover (less the faint haze floor).
-                        cloud = (DEC[(cp >> 16) & 0xFF] + DEC[(cp >> 8) & 0xFF] + DEC[cp & 0xFF]) / 3.0;
-                        cloud = clamp01((cloud - CLOUD_FLOOR) / (1 - CLOUD_FLOOR));
-                        cr += (1 - cr) * cloud; cg += (1 - cg) * cloud; cb += (1 - cb) * cloud;
-                    }
-                    double lr = cr * kr, lg = cg * kg, lb = cb * kb;
-
-                    // Sunglint on open water (blue map pixels), where cloud lets the Sun through: the
-                    // Sun mirrored by the wave facets (LinearLight.oceanGlint), dimmed by the eclipse
-                    // as the rest of the sunlight is.
-                    if (oceanGlint && sun > 0 && sb > sr + 8 && sb > sg + 4) {
-                        double glint = LinearLight.oceanGlint(nx * hlx + ny * hly + nz * hlz, lx * hlx + ly * hly + lz * hlz, nz)
-                                * (1 - cloud) * ecl;
-                        lr += glint; lg += glint; lb += glint;
-                    }
-                    // Night-side city lights (emissive), dimmed under cloud cover. Driven only by the
-                    // day/night terminator — an eclipse umbra darkens the ground but does not switch city
-                    // lights on, so a day-side umbra reads as a plain dark shadow disc.
-                    if (nightTex != null) {
-                        double nightW = 1.0 - smoothstep(0.02, 0.22, d);
-                        if (nightW > 0.001) {
-                            nightW *= (1 - cloud * 0.7);
-                            SphereRaster.bilinearLinear(nightTex, nTw, nTh, u, v, np);   // same longitude as surface
-                            double nb = NIGHT_GAIN * nightW;
-                            lr += np[0] * nb; lg += np[1] * nb; lb += np[2] * nb;
+                                // Sunglint on open water (blue map pixels), where cloud lets the Sun through:
+                                // the Sun mirrored by the wave facets (LinearLight.oceanGlint), dimmed by the
+                                // eclipse and the air as the rest of the direct sunlight is.
+                                if (oceanGlint && sun > 0 && sb > sr + 8 && sb > sg + 4) {
+                                    double glint = LinearLight.oceanGlint(nx * hlx + ny * hly + nz * hlz, lx * hlx + ly * hly + lz * hlz, nz)
+                                            * (1 - cloud) * ecl;
+                                    lr += glint * tr; lg += glint * tg; lb += glint * tb;
+                                }
+                                // Night-side city lights (emissive), dimmed under cloud cover. Driven only by
+                                // the day/night terminator — an eclipse umbra darkens the ground but does not
+                                // switch city lights on, so a day-side umbra reads as a plain dark shadow disc.
+                                if (nightTex != null) {
+                                    double nightW = 1.0 - smoothstep(0.02, 0.22, Math.max(d, 0));
+                                    if (nightW > 0.001) {
+                                        nightW *= (1 - cloud * 0.7);
+                                        SphereRaster.bilinearLinear(nightTex, nTw, nTh, u, v, np);   // same longitude as surface
+                                        double nb = NIGHT_GAIN * nightW;
+                                        lr += np[0] * nb; lg += np[1] * nb; lb += np[2] * nb;
+                                    }
+                                }
+                            }
                         }
                     }
-                    out[p] = a24 | LinearLight.encodeRGB(lr, lg, lb);
+                    double se = air && b < 1 ? ecl : 1;                  // the Moon's shadow dims the air over it too
+                    out[p] = pixel(lr * fr + sr0 * se, lg * fg + sg0 * se, lb * fb + sb0 * se, opacity);
                 }
             }
+        }
+
+        /**
+         * ARGB (not premultiplied) of a pixel whose light is linear (r, g, b), premultiplied by its
+         * coverage, and whose opacity is {@code a}: the light is encoded as it is (exact over black
+         * space), with the opacity raised to at least the encoded value so a glowing atmosphere,
+         * which adds more light than it hides, stays representable. Mirror of the GPU display pass.
+         */
+        static int pixel(double r, double g, double b, double a) {
+            int er = LinearLight.encode(r), eg = LinearLight.encode(g), eb = LinearLight.encode(b);
+            if (a >= 1) return 0xFF000000 | (er << 16) | (eg << 8) | eb;
+            int m = Math.max(er, Math.max(eg, eb));
+            int ai = Math.max((int) (a * 255 + 0.5), m);
+            if (ai <= 0) return 0;
+            if (ai >= 255) return 0xFF000000 | (er << 16) | (eg << 8) | eb;
+            double k = 255.0 / ai;
+            return (ai << 24) | (Math.min(255, (int) (er * k + 0.5)) << 16)
+                    | (Math.min(255, (int) (eg * k + 0.5)) << 8) | Math.min(255, (int) (eb * k + 0.5));
         }
     }
 
@@ -5657,121 +5673,6 @@ public class SolarSystemSimulation extends JPanel
             factor *= 1.0 - blocked;
         }
         return factor;
-    }
-
-    /**
-     * A thin atmospheric limb glow around a body: a scattering shell that peaks at the limb,
-     * bleeds a little past the disc, and is brightest on the Sun-facing edge (with faint airglow
-     * the rest of the way round), laid over the body so it brightens the lit limb and reads as
-     * one glow that hugs the edge rather than a ring floating in the black.
-     *
-     * <p>It is evaluated at every device pixel of its ring — only the ring: each row visits just
-     * the two spans where the glow can be non-zero — and composited over whatever the raster
-     * already holds (the body itself, when drawn together).</p>
-     */
-    static final class Halo {
-        final int tr, tg, tb;
-        final double strength, H, innerW, ext, lsx, lsy;
-
-        /**
-         * @param tint     RGB of the haze
-         * @param strength peak opacity (0..1)
-         * @param heightR  scale height as a fraction of planet radius
-         * @param lightDx/lightDy screen direction (y down) toward the Sun
-         */
-        Halo(int[] tint, double strength, double heightR, double lightDx, double lightDy) {
-            tr = tint[0]; tg = tint[1]; tb = tint[2];
-            this.strength = strength;
-            // Glow profile centered ON the limb: a rim that reaches a little onto the disc
-            // (innerW) and only a thin bleed into space (H), so it hugs the surface instead
-            // of standing off as a separate arc.
-            H = Math.max(0.008, heightR * 0.42);       // outer scale height (space side) - tight
-            innerW = Math.max(0.030, heightR);         // how far the rim reaches onto the disc
-            ext = 1.0 + 3.0 * H;                       // outer extent (~3 thin scale heights)
-            double slen = Math.hypot(lightDx, lightDy);
-            lsx = slen > 1e-9 ? lightDx / slen : 1.0;
-            lsy = slen > 1e-9 ? lightDy / slen : 0.0;
-        }
-
-        /** Composite the glow over raster rows [y0, y1) of the window ({@code inv*}: 1 / radius in device px). */
-        void rows(int[] out, int stride, SphereRaster.Window win, double invRx, double invRy, double rad,
-                  int y0, int y1) {
-            double rIn = Math.max(0, 1 - innerW), rIn2 = rIn * rIn, ext2 = ext * ext;
-            for (int iy = y0; iy < y1; iy++) {
-                double ny = -(win.py(iy) - win.cy) * invRy, ny2 = ny * ny;
-                if (ny2 >= ext2) continue;
-                double ox = Math.sqrt(ext2 - ny2), ix2 = rIn2 - ny2, ixw = ix2 > 0 ? Math.sqrt(ix2) : -1;
-                // Columns where |nx| is in [ixw, ox]: two spans (one when the row passes over the hole's edge).
-                double toCol = 1.0 / (invRx * win.step), c0 = (win.cx - win.x0) / win.step - 0.5;
-                int aL = (int) Math.floor(c0 - ox * toCol) - 1, aR = (int) Math.ceil(c0 + ox * toCol) + 1;
-                int hL = ixw > 0 ? (int) Math.ceil(c0 - ixw * toCol) + 1 : Integer.MAX_VALUE;
-                int hR = ixw > 0 ? (int) Math.floor(c0 + ixw * toCol) - 1 : Integer.MIN_VALUE;
-                int rowBase = iy * stride;
-                for (int ix = Math.max(0, aL), end = Math.min(win.rw, aR + 1); ix < end; ix++) {
-                    if (ix >= hL && ix <= hR) { ix = hR; continue; }   // skip the disc's interior
-                    double nx = (win.px(ix) - win.cx) * invRx;
-                    double rUnit = Math.sqrt(nx * nx + ny2);
-                    if (rUnit > ext) continue;
-                    double dr = rUnit - 1.0;                 // signed distance from the limb
-                    double density;
-                    if (dr <= 0) {
-                        double t = -dr / innerW;             // 0 at limb -> 1 at inner edge
-                        density = t >= 1 ? 0 : (1 - t * t);  // brightest at the limb, onto the disc
-                    } else {
-                        density = Math.exp(-dr / H);         // thin bleed just past the limb
-                    }
-                    if (density < 0.004) continue;
-                    // Screen direction of this point from the centre (y down), against the Sun's.
-                    double dot = rUnit > 1e-6 ? (nx * lsx - ny * lsy) / rUnit : 0.0;
-                    double lit = 0.05 + 0.95 * clamp01(dot * 0.5 + 0.5);
-                    lit *= lit;                              // concentrate toward the day limb
-                    double a = clamp01(density * lit * strength);
-                    if (a < 0.003) continue;
-                    double hot = Math.min(1.0, density) * 0.25;  // whiter at the very edge
-                    int rr = (int) (tr + (255 - tr) * hot);
-                    int gg = (int) (tg + (255 - tg) * hot);
-                    int bb = (int) (tb + (255 - tb) * hot);
-                    int p = rowBase + ix;
-                    out[p] = over(rr, gg, bb, (int) (a * 255), out[p]);
-                }
-            }
-        }
-
-        /** Source-over of a non-premultiplied colour with alpha {@code sa} (0..255) onto ARGB {@code dst}. */
-        private static int over(int r, int g, int b, int sa, int dst) {
-            int da = dst >>> 24;
-            if (sa <= 0) return dst;
-            if (da == 0) return (sa << 24) | (r << 16) | (g << 8) | b;
-            int ia = 255 - sa;
-            if (da == 255) {
-                int or = (r * sa + ((dst >> 16) & 0xFF) * ia + 127) / 255;
-                int og = (g * sa + ((dst >> 8) & 0xFF) * ia + 127) / 255;
-                int ob = (b * sa + (dst & 0xFF) * ia + 127) / 255;
-                return 0xFF000000 | (or << 16) | (og << 8) | ob;
-            }
-            int oa = sa + (da * ia + 127) / 255;                     // general case: the limb's partial pixels
-            int dw = da * ia;                                        // destination weight ×255
-            int or = (r * sa * 255 + ((dst >> 16) & 0xFF) * dw) / (oa * 255);
-            int og = (g * sa * 255 + ((dst >> 8) & 0xFF) * dw) / (oa * 255);
-            int ob = (b * sa * 255 + (dst & 0xFF) * dw) / (oa * 255);
-            return (Math.min(255, oa) << 24) | (Math.min(255, or) << 16) | (Math.min(255, og) << 8) | Math.min(255, ob);
-        }
-    }
-
-    /** Draw a body's atmospheric glow on its own (for a body not drawn as a sphere this frame). */
-    private void drawAtmosphere(Graphics2D g2, double px, double py, double pr, Halo halo) {
-        if (halo == null || halo.strength <= 0 || pr < 2) return;
-        double half = pr * halo.ext;
-        SphereRaster.Window win = SphereRaster.window(g2, px, py, half, half, getWidth(), getHeight());
-        if (win == null) return;
-        // (Drawn here even in a GPU frame: it goes over a body shaded on the CPU, Saturn, which
-        // is in the overlay, so the glow must be too to stay on top of it.)
-        int[] out = SphereRaster.raster(win.rw, win.rh);
-        int stride = SphereRaster.stride();
-        for (int y = 0; y < win.rh; y++) Arrays.fill(out, y * stride, y * stride + win.rw, 0);
-        double invRx = 1.0 / (pr * win.sx), invRy = 1.0 / (pr * win.sy), rad = 0.5 * (pr * win.sx + pr * win.sy) / win.step;
-        parallelRows(0, win.rh, win.rw / 4, (a, b) -> halo.rows(out, stride, win, invRx, invRy, rad, a, b));
-        SphereRaster.blit(g2, win);
     }
 
     private static double clamp01(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
@@ -7208,6 +7109,52 @@ public class SolarSystemSimulation extends JPanel
         geLat = 32.78; geLon = -96.80; geZoom = geTargetZoom = 4.5;
         writeShot(dir + "/shot_eclipse_texas.png", W, H);
         earthExplorerActive = false;
+
+        // Q–S) Atmospheres at the angles where scattering shows: Venus near inferior conjunction
+        //      (its haze lit from behind rings the night side), Earth back-lit, and a close-up of
+        //      Earth's limb (the surface under the haze at grazing angles).
+        goToSimTime(0.0);
+        focusPlanetHeadless(1, W, H, 0.55);
+        aimPhaseHeadless(1, 172);
+        writeShot(dir + "/shot_venus_crescent.png", W, H);
+        focusPlanetHeadless(2, W, H, 0.55);
+        aimPhaseHeadless(2, 150);
+        writeShot(dir + "/shot_earth_backlit.png", W, H);
+        focusPlanetHeadless(2, W, H, 6.0);
+        aimPhaseHeadless(2, 80);
+        double[] lv = viewLight(camX, camY, camZ);               // pan to the sunward limb
+        double lh = Math.hypot(lv[0], lv[1]);
+        double off = 0.93 * RADIUS_M[2] * currentZoom * METERS_TO_PIXELS;
+        writeShotOffset(dir + "/shot_earth_limb_closeup.png", W, H, lv[0] / lh * off, -lv[1] / lh * off);
+        setViewPitch(0.0);
+        setViewYaw(0.0);
+    }
+
+    /**
+     * Turn the head-less camera edge-on to the ecliptic and round so that planet {@code i} is seen
+     * at phase angle {@code phaseDeg} (0 = full, 180 = the Sun straight behind it).
+     */
+    private void aimPhaseHeadless(int i, double phaseDeg) {
+        setViewPitch(Math.PI / 2);
+        double theta = Math.atan2(-planetY[i], -planetX[i]);    // planet → Sun, ecliptic plane
+        // Edge-on, the view-frame z of a world direction at angle θ is sin(θ + yaw): the Sun is
+        // seen at phase g when that is cos g.
+        setViewYaw(Math.asin(Math.cos(Math.toRadians(phaseDeg))) - theta);
+    }
+
+    /** As {@link #writeShot}, with the view panned by (dx, dy) screen pixels. */
+    private void writeShotOffset(String path, int w, int h, double dx, double dy) {
+        double[] c = {camX, camY, camZ};
+        // Shift the camera along the screen axes: world point under screen offset (dx, dy).
+        double s = 1 / (currentZoom * METERS_TO_PIXELS);
+        double rx = dx * s, dn = dy * s;                          // right, down in metres
+        // screen right = −(x cos yaw − y sin yaw); screen down = (x sin yaw + y cos yaw) cos p − z sin p
+        double cy = Math.cos(viewYawRad), sy = Math.sin(viewYawRad), cp = Math.cos(viewPitchRad), spp = Math.sin(viewPitchRad);
+        camX += -rx * cy + dn * sy * cp;
+        camY += rx * sy + dn * cy * cp;
+        camZ += -dn * spp;
+        writeShot(path, w, h);
+        camX = c[0]; camY = c[1]; camZ = c[2];
     }
 
     /**

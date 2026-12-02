@@ -752,6 +752,40 @@ depth τ (from the ring map's opacity), lit at μ₀ = sin(Sun elevation) and se
 - The **ring shadow on the planet** is sunlight transmitted through the slab, e^(−τ/μ₀).
 - The **planet's shadow on the rings** is ray-traced.
 
+## Atmospheres
+
+Earth, Venus, Mars, Jupiter, Uranus, Neptune and Pluto have a real atmosphere over their
+maps (`Atmosphere`). Sunlight is scattered once by the gas (Rayleigh) and by aerosols or haze
+(Henyey–Greenstein), and absorbed on the way in and out. That single model gives:
+
+- the blue haze over Earth's day side;
+- the reddened light at the terminator;
+- the thin blue limb;
+- Mars' dusty limb and soft twilight;
+- the ring of lit haze round Venus near inferior conjunction.
+
+It is integrated in a spherical shell for each frame's lighting. The surface under it is dimmed
+by the air along the view ray and lit by the slant sunlight plus diffuse skylight. A shell
+thinner than a pixel is averaged over the pixel, so it neither vanishes nor flickers. While a
+planet moves along its orbit, the scattered light is blended between tables built on a fine
+grid of scattering angles, with the next one built ahead in the background, so the per-frame
+cost stays small.
+
+| Body | Constituents | Source of the values |
+|---|---|---|
+| Earth | Air, τ(550 nm) = 0.097 | Bucholtz 1995 |
+| | Aerosol, τ = 0.12, scale height 1.2 km | |
+| | Ozone, 300 DU | |
+| Venus | CO₂ above the cloud tops | |
+| | Upper sulphuric-acid haze, τ = 0.2, scale height 4 km | Pioneer Venus, Venus Express |
+| Mars | Dust, τ = 0.4, absorbing in blue | Wolff et al. 2009; MSL |
+
+The RGB channels stand for 645, 548 and 442 nm, the effective wavelengths of the sRGB
+channels for sunlight. Maps that are already photographs of a planet through its air (all but
+Earth's) are corrected so that the disc centre at full phase still shows the map.
+**`AtmosphereTest`** checks the result against the closed-form thin-layer formula, against
+Beer–Lambert transmittance and against energy conservation.
+
 ## Data sources
 
 - Planet, dwarf-planet, comet, asteroid and satellite states: **JPL Horizons**
