@@ -58,6 +58,7 @@ The wrapper needs no local Gradle install and auto-provisions a matching JDK:
 ./gradlew run -Pbench         # time typical views (update + paint per frame), then exit
 ./gradlew run -Ppitch=30      # start with the view tilted 30 deg off top-down
 ./gradlew run -Pyaw=45        # start rotated 45 deg in azimuth
+./gradlew run -Pcine=cinematics/lunar-eclipse.cine   # render a cinematic script, then exit
 ```
 
 If the JOGL jars aren't in the default location, point the build at them:
@@ -395,6 +396,22 @@ a staged one.
 - **`MoonDataTest`** — every moon's tabulated semi-major axis and period are
   mutually consistent with the parent's mass under Kepler's third law (worst 0.7%);
   this caught bad data for Dione, Umbriel, Ariel and Charon.
+
+### The Moon in Earth's shadow
+
+A totally eclipsed Moon is not black. Sunlight that skims Earth's limb is bent into the shadow
+by the air, about 70′ for a ray grazing the ground, and dimmed along its long path through it
+(`UmbraLight`):
+- the lowest rays are reddest and reach the shadow's centre;
+- rays through the ozone layer above the clouds reach its edge, bluer than sunlight
+  (the Chappuis band absorbs red and green);
+- clouds block part of the lowest few kilometres.
+
+The light uses the same gas, aerosol and ozone as Earth's drawn atmosphere, spread over the
+Sun's disc. At the umbra's centre the Moon gets about 10⁻⁵ of full sunlight, as dark and red
+as a typical total eclipse (Danjon L ≈ 2). That is too dim to see without more exposure: the
+cinematic renderer's auto exposure (below) brings it up. **`UmbraLightTest`** checks the
+refraction against the horizon's, the umbra's colour and brightness, and its edge.
 
 ## The other planets' moons
 
@@ -785,6 +802,55 @@ channels for sunlight. Maps that are already photographs of a planet through its
 Earth's) are corrected so that the disc centre at full phase still shows the map.
 **`AtmosphereTest`** checks the result against the closed-form thin-layer formula, against
 Beer–Lambert transmittance and against energy conservation.
+
+## Cinematics
+
+`-Dsss.cine=<script>` (or `./gradlew run -Pcine=<script>`) renders a scripted shot frame by
+frame and exits. The frames are numbered PNGs in `renders/<name>/`, plus an MP4 if `ffmpeg`
+is on the PATH. Every frame is drawn at its exact time in the shot, never at however long the
+previous one took, so a render comes out the same every time. Options:
+- `-Dsss.cine.out=<dir>`: another output folder.
+- `-Dsss.cine.every=10`: render every 10th frame for a quick look.
+
+A script is plain text: settings, then camera keyframes (`Cinematic` documents every field).
+
+```
+size 1920 1080
+fps 30
+supersample 2            # drawn at 2x and averaged down in linear light
+motionblur 0.5 4         # shutter open half of each frame, 4 sub-frames
+start 2025-09-07T16:00Z
+
+at 0   target Moon span 3.2 R yaw sun+4 pitch 84 exposure auto
+at 7   date +1h45m
+at 20  date +4h15m yaw sun+6
+```
+
+Each key sets these fields; any it leaves out keep the previous key's value:
+- **`target`**: the body the camera looks at.
+- **`span`**: the height of the view at the target, in `km`, `AU` or the target's radii `R`.
+- **`yaw`** and **`pitch`**: the direction the camera looks from. `yaw sun+φ` is a bearing from
+  the target's Sun direction, so the lighting holds while the target orbits: 0 is full phase,
+  180 is back-lit.
+- **`date`**: the clock, as a UTC date or relative to `start` (`+1h45m`).
+- **`exposure`**: a fixed number of stops, or `auto`.
+
+Between keys every channel follows a monotone cubic. The motion is smooth and never
+overshoots a key. The camera eases in and out at the ends, and the clock keeps a steady rate.
+
+**Exposure.** The bodies' linear light is scaled by 2^EV before the display curve, as a
+camera's exposure would. `auto` meters the bodies' light before exposure, as the
+luminance-weighted mean Σ L² / Σ L. That tracks the lit part of the scene, not how much of the
+frame is dark. The meter adapts like an eye with the `adapt` time constant. A fully lit planet
+of ordinary albedo meters at about 0 EV. A totally eclipsed Moon meters at about +13 EV, which
+is what makes its red light visible.
+
+Two scripts come with the app:
+- `cinematics/earth-to-moon.cine`: Earth's day side, then a pan to the Moon.
+- `cinematics/lunar-eclipse.cine`: the total lunar eclipse of 7 September 2025.
+
+**`CinematicTest`** checks the script parser, that the curves never overshoot, the exposure
+meter and adaptation, and that frames are averaged in linear light.
 
 ## Data sources
 

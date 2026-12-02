@@ -212,7 +212,7 @@ final class Atmosphere {
      * {@code mu} out to the top of the atmosphere (the ray must clear the planet). Integrated in
      * two pieces split at the ray's lowest point, with nodes crowded toward it.
      */
-    private void rayColumn(double r, double mu, double[] out) {
+    void rayColumn(double r, double mu, double[] out) {
         double rt = 1 + top;
         double d = -r * mu + Math.sqrt(Math.max(0, r * r * (mu * mu - 1) + rt * rt));
         double tLow = Math.max(0, Math.min(d, -r * mu));

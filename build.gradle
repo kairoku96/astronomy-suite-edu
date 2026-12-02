@@ -102,6 +102,8 @@ application {
 // ./gradlew run -Pshot=out/dir  head-less showcase PNGs, then exit    (-Dsss.shot=...)
 // ./gradlew run -Ppitch=30      start tilted 30 deg off top-down      (-Dsss.pitch=...)
 // ./gradlew run -Pyaw=45        start rotated 45 deg in azimuth        (-Dsss.yaw=...)
+// ./gradlew run -Pcine=cinematics/lunar-eclipse.cine  render a cinematic script, then exit
+//                                (-Dsss.cine=...; -PcineEvery=10 renders every 10th frame)
 tasks.named('run') {
     dependsOn checkJogl
     if (project.hasProperty('cpu'))   jvmArgs '-Dsss.cpu=1'
@@ -109,4 +111,6 @@ tasks.named('run') {
     if (project.hasProperty('shot'))  jvmArgs "-Dsss.shot=${project.property('shot')}"
     if (project.hasProperty('pitch')) jvmArgs "-Dsss.pitch=${project.property('pitch')}"
     if (project.hasProperty('yaw'))   jvmArgs "-Dsss.yaw=${project.property('yaw')}"
+    if (project.hasProperty('cine'))  jvmArgs "-Dsss.cine=${project.property('cine')}"
+    if (project.hasProperty('cineEvery')) jvmArgs "-Dsss.cine.every=${project.property('cineEvery')}"
 }

@@ -90,6 +90,14 @@ final class GLSphereRenderer implements GLEventListener {
     private BufferedImage frame;     // TYPE_INT_ARGB_PRE, the read-back bodies layer
     private boolean frameOk;
     private int pbo;                 // pixel-pack buffer the frame is read back through
+
+    // Exposure and metering (see setExposure, setMetering).
+    private float exposure = 1f;
+    private boolean metering;
+    private Prog meterProg;
+    private int meterFbo, meterTex;
+    private final double[] meterSums = new double[2];
+    private static final int METER_W = 128, METER_H = 64;
     private long pboSize;
 
     /** One lit, textured sphere (see {@link #sphere}). Frame coordinates are device pixels, y down. */
@@ -110,6 +118,9 @@ final class GLSphereRenderer implements GLEventListener {
         // The atmosphere's table for this frame (or null), and the Sun's direction on screen
         // (unit, x right and y up, the disc's own axes).
         Atmosphere.Slice atmo; String atmoKey; double lsx, lsy;
+        // Light refracted into the shadow of occluder 0 (Earth's air; see UmbraLight), or null,
+        // and this body's radius in that occluder's radii.
+        UmbraLight.Table umbra; double umbraScale;
     }
 
     GLSphereRenderer() {
@@ -146,6 +157,24 @@ final class GLSphereRenderer implements GLEventListener {
 
     // --- recording a frame ------------------------------------------------------------------
 
+    /**
+     * Scale the scene's linear light by {@code k} before the display curve: the exposure of a
+     * camera, 1 by default. Applies from the next frame.
+     */
+    void setExposure(double k) { exposure = (float) k; }
+
+    /**
+     * While on, each frame also measures its bodies' light before exposure (see {@link #meter}).
+     * Off by default: it costs one pass over the frame.
+     */
+    void setMetering(boolean on) { metering = on; }
+
+    /**
+     * The last frame's Σ L and Σ L² over its pixels, L the luminance of the premultiplied
+     * linear light before exposure; zeros when metering is off or the frame had no bodies.
+     */
+    double[] meter() { return meterSums.clone(); }
+
     /** Start recording a frame of {@code w × h} device pixels. */
     void begin(int w, int h) {
         frameW = w; frameH = h;
@@ -164,6 +193,7 @@ final class GLSphereRenderer implements GLEventListener {
      */
     BufferedImage end(List<Rectangle> rects) {
         rects.clear();
+        meterSums[0] = meterSums[1] = 0;
         if (!isAvailable()) { items.clear(); return null; }
         if (items.isEmpty()) return frame != null ? frame : (frame = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB_PRE));
         // The rectangles to read back: the union of what each item covers, merged until disjoint
@@ -223,6 +253,8 @@ final class GLSphereRenderer implements GLEventListener {
                 anisotropy = Math.max(1, Math.min(16, mx[0]));
             }
             displayProg = new Prog(gl, VERT_SRC, DISPLAY_FRAG);
+            try { meterProg = new Prog(gl, VERT_SRC, METER_FRAG); }
+            catch (RuntimeException e) { meterProg = null; }   // metering is optional
             gl.glUseProgram(sphereProg.id);
             gl.glUniform1i(sphereProg.u("uDiffuse"), 0);
             gl.glUniform1i(sphereProg.u("uNight"), 1);
@@ -230,8 +262,10 @@ final class GLSphereRenderer implements GLEventListener {
             gl.glUniform1i(sphereProg.u("uNormal"), 3);
             gl.glUniform1i(sphereProg.u("uSpec"), 4);
             gl.glUniform1i(sphereProg.u("uAtmo"), 5);
+            gl.glUniform1i(sphereProg.u("uUmbra"), 6);
             gl.glUseProgram(displayProg.id);
             gl.glUniform1i(displayProg.u("uHdr"), 0);
+            if (meterProg != null) { gl.glUseProgram(meterProg.id); gl.glUniform1i(meterProg.u("uHdr"), 0); }
             gl.glUseProgram(0);
             gl.glDisable(GL.GL_DEPTH_TEST);
             gl.glDisable(GL.GL_CULL_FACE);
@@ -245,7 +279,7 @@ final class GLSphereRenderer implements GLEventListener {
 
     @Override public void dispose(GLAutoDrawable d) {
         GL2 gl = d.getGL().getGL2();
-        for (Prog p : new Prog[]{sphereProg, displayProg})
+        for (Prog p : new Prog[]{sphereProg, displayProg, meterProg})
             if (p != null) try { gl.glDeleteProgram(p.id); } catch (Throwable ignored) { }
         for (int id : texIds.values()) {
             try { gl.glDeleteTextures(1, new int[]{id}, 0); } catch (Throwable ignored) { }
@@ -277,6 +311,7 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glBlendFunc(GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA);
         for (Object it : items) if (it instanceof Sphere s) drawSphere(gl, s, H);
         gl.glDisable(GL.GL_BLEND);
+        if (metering && meterProg != null) meterFrame(gl, W, H);
 
         // 2. Display transform into the 8-bit target, over just the rectangles to read back.
         gl.glBindFramebuffer(GL.GL_FRAMEBUFFER, ldrFbo);
@@ -285,6 +320,7 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glActiveTexture(GL.GL_TEXTURE0);
         gl.glBindTexture(GL.GL_TEXTURE_2D, hdrTex);
         gl.glUniform2f(displayProg.u("uInvSize"), 1f / targetW, 1f / targetH);
+        gl.glUniform1f(displayProg.u("uExposure"), exposure);
         for (Rectangle r : readRects) quad(gl, r.x, r.y, r.x + r.width, r.y + r.height, W, H);
 
         // 3. Read the rectangles back as packed ARGB: BGRA + UNSIGNED_INT_8_8_8_8_REV is
@@ -329,6 +365,40 @@ final class GLSphereRenderer implements GLEventListener {
     }
 
     /** A quad over frame pixels [x0, x1) × [y0, y1) (y down), with texture coords 0..1 from its top-left. */
+    /**
+     * Sum L and L² over the frame's W × H pixels of the high-range buffer: each pixel of a small
+     * float target adds up one block of the frame, and the blocks are summed here.
+     */
+    private void meterFrame(GL2 gl, int W, int H) {
+        if (meterFbo == 0) {
+            int[] f = new int[1], t = new int[1];
+            gl.glGenFramebuffers(1, f, 0);
+            gl.glGenTextures(1, t, 0);
+            meterFbo = f[0]; meterTex = t[0];
+            if (!attach(gl, meterFbo, meterTex, GL_RGBA32F, GL.GL_FLOAT, METER_W, METER_H)) {
+                meterProg = null;                       // no float target: metering unavailable
+                return;
+            }
+        }
+        int bw = (W + METER_W - 1) / METER_W, bh = (H + METER_H - 1) / METER_H;
+        if (bw > 64 || bh > 64) return;                 // beyond 8192 × 4096: not metered
+        gl.glBindFramebuffer(GL.GL_FRAMEBUFFER, meterFbo);
+        gl.glViewport(0, 0, METER_W, METER_H);
+        gl.glUseProgram(meterProg.id);
+        gl.glActiveTexture(GL.GL_TEXTURE0);
+        gl.glBindTexture(GL.GL_TEXTURE_2D, hdrTex);
+        gl.glUniform2f(meterProg.u("uInvSize"), 1f / targetW, 1f / targetH);
+        gl.glUniform2f(meterProg.u("uBlock"), bw, bh);
+        gl.glUniform2f(meterProg.u("uFrame"), W, H);
+        quad(gl, 0, 0, METER_W, METER_H, METER_W, METER_H);
+        java.nio.FloatBuffer px = java.nio.FloatBuffer.allocate(METER_W * METER_H * 4);
+        gl.glPixelStorei(GL.GL_PACK_ALIGNMENT, 4);
+        gl.glReadPixels(0, 0, METER_W, METER_H, GL.GL_RGBA, GL.GL_FLOAT, px);
+        double sl = 0, sl2 = 0;
+        for (int i = 0; i < METER_W * METER_H; i++) { sl += px.get(4 * i); sl2 += px.get(4 * i + 1); }
+        meterSums[0] = sl; meterSums[1] = sl2;
+    }
+
     private static void quad(GL2 gl, double x0, double y0, double x1, double y1, int W, int H) {
         float l = (float) (x0 / W * 2 - 1), r = (float) (x1 / W * 2 - 1);
         float t = (float) (1 - y0 / H * 2), b = (float) (1 - y1 / H * 2);
@@ -384,6 +454,12 @@ final class GLSphereRenderer implements GLEventListener {
             for (int k = 0; k < o.length; k++) o[k] = (float) s.occ[k];
             gl.glUniform4fv(p.u("uOcc"), occN, o, 0);
         }
+        boolean umbra = s.umbra != null && occN > 0 && !s.emissive;
+        gl.glUniform1i(p.u("uUmbraOn"), umbra ? 1 : 0);
+        if (umbra) {
+            gl.glUniform1f(p.u("uUmbraScale"), (float) s.umbraScale);
+            bindUmbra(gl, s.umbra);
+        }
         boolean atmo = s.atmo != null && !s.emissive;
         gl.glUniform1i(p.u("uHasAtmo"), atmo ? 1 : 0);
         if (atmo) {
@@ -401,6 +477,30 @@ final class GLSphereRenderer implements GLEventListener {
     }
 
     /** Bind (uploading when it changed) an atmosphere's table to texture unit 5, as a float texture. */
+    private int umbraTex;
+    private UmbraLight.Table umbraUploaded;
+
+    /** The umbra-light table as an N × 1 float texture on unit 6. */
+    private void bindUmbra(GL2 gl, UmbraLight.Table t) {
+        gl.glActiveTexture(GL.GL_TEXTURE6);
+        if (umbraTex == 0) { int[] ids = new int[1]; gl.glGenTextures(1, ids, 0); umbraTex = ids[0]; }
+        gl.glBindTexture(GL.GL_TEXTURE_2D, umbraTex);
+        if (umbraUploaded != t) {
+            float[] rgba = new float[UmbraLight.N * 4];
+            for (int i = 0; i < UmbraLight.N; i++)
+                for (int c = 0; c < 3; c++) rgba[4 * i + c] = t.rgb[3 * i + c];
+            gl.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4);
+            gl.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL_RGBA32F, UmbraLight.N, 1, 0, GL.GL_RGBA, GL.GL_FLOAT,
+                    java.nio.FloatBuffer.wrap(rgba));
+            gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
+            gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR);
+            gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE);
+            gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE);
+            umbraUploaded = t;
+        }
+        gl.glActiveTexture(GL.GL_TEXTURE0);
+    }
+
     private void bindAtmosphere(GL2 gl, String key, Atmosphere.Slice a) {
         gl.glActiveTexture(GL.GL_TEXTURE5);
         Integer id = atmoIds.get(key);
@@ -646,6 +746,9 @@ final class GLSphereRenderer implements GLEventListener {
         "uniform int uEmissive, uSunLimb, uEarth, uHasNight, uHasClouds, uOceanGlint, uHasNormal, uHasSpec, uOccN, uHasShine, uHasAtmo;\n" +
         "uniform vec3 uShineDir, uShineRGB;\n" +
         "uniform vec4 uOcc[8];\n" +
+        "uniform int uUmbraOn;\n" +
+        "uniform float uUmbraScale;\n" +
+        "uniform sampler2D uUmbra;\n" +
         "uniform float uSunAlpha;\n" +
         "uniform vec2 uScale, uOff;\n" +
         "uniform float uRad;\n" +
@@ -682,6 +785,16 @@ final class GLSphereRenderer implements GLEventListener {
         "    f *= 1.0 - clamp(blocked, 0.0, 1.0);\n" +
         "  }\n" +
         "  return f;\n" +
+        "}\n" +
+        // Mirror of the CPU path: sunlight refracted into occluder 0's shadow by its air (UmbraLight),
+        // by the distance from the shadow's axis in the occluder's radii.
+        "vec3 umbraLight(vec3 N){\n" +
+        "  vec3 w = uOcc[0].xyz - N;\n" +
+        "  float along = dot(w, uL);\n" +
+        "  if (along <= 0.0) return vec3(0.0);\n" +
+        "  float x = sqrt(max(dot(w,w) - along*along, 0.0)) * uUmbraScale / " + UmbraLight.RHO_MAX + ";\n" +
+        "  if (x >= 1.0) return vec3(0.0);\n" +
+        "  return texture2D(uUmbra, vec2((x*" + (UmbraLight.N - 1) + ".0 + 0.5)/" + UmbraLight.N + ".0, 0.5)).rgb;\n" +
         "}\n" +
         // Mirror of LinearLight.photometric: lunar-Lambert, Lambert when L = 0.
         "float photometric(float mu0, float mu, float L){\n" +
@@ -783,6 +896,7 @@ final class GLSphereRenderer implements GLEventListener {
         "    float mu = Nsh.z;\n" +
         "    float d = max(0.0, dot(Nsh, uL));\n" +
         "    float sun = photometric(d, mu, uLunarL);\n" +
+        "    float phot = sun;\n" +
             // The cast shadow takes the share of the Sun's disc the occluder hides; it dims sunlight only.
         "    ecl = uOccN > 0 ? eclipse(N) : 1.0;\n" +
         "    sun *= ecl;\n" +
@@ -795,6 +909,7 @@ final class GLSphereRenderer implements GLEventListener {
         "      tsun = atmo(mc, uAtmoDim.z + 1.0).rgb;\n" +
         "      light = sun*tsun + atmo(mc, uAtmoDim.z + 2.0).rgb * ecl;\n" +
         "    }\n" +
+        "    if (uUmbraOn == 1 && phot > 0.0) light += phot * umbraLight(N);\n" +
         "    if (uHasShine == 1) light += uShineRGB * photometric(max(0.0, dot(Nsh, uShineDir)), mu, uShineL);\n" +
         "    if (uEarth == 0){\n" +
         "      col = base*light;\n" +
@@ -867,10 +982,36 @@ final class GLSphereRenderer implements GLEventListener {
         "#version 120\n" +
         "uniform sampler2D uHdr;\n" +
         "uniform vec2 uInvSize;\n" +
+        "uniform float uExposure;\n" +
         DISPLAY_FUNCS +
         "void main(){\n" +
         "  vec4 c = texture2D(uHdr, gl_FragCoord.xy * uInvSize);\n" +
-        "  vec3 d = toDisplay(c.rgb);\n" +
+        "  vec3 d = toDisplay(c.rgb * uExposure);\n" +
         "  gl_FragColor = vec4(d, max(c.a, max(d.r, max(d.g, d.b))));\n" +
+        "}\n";
+
+    /**
+     * Light meter: output pixel (i, j) sums L and L² (L = Rec. 709 luminance of the linear light)
+     * over its uBlock-sized block of the frame. Mirror of the CPU path's sums in SphereShader.
+     */
+    private static final String METER_FRAG =
+        "#version 120\n" +
+        "uniform sampler2D uHdr;\n" +
+        "uniform vec2 uInvSize, uBlock, uFrame;\n" +
+        "void main(){\n" +
+        "  vec2 o = floor(gl_FragCoord.xy) * uBlock;\n" +
+        "  vec2 s = vec2(0.0);\n" +
+        "  for (int j = 0; j < 64; j++) {\n" +
+        "    if (float(j) >= uBlock.y) break;\n" +
+        "    for (int i = 0; i < 64; i++) {\n" +
+        "      if (float(i) >= uBlock.x) break;\n" +
+        "      vec2 p = o + vec2(float(i), float(j)) + 0.5;\n" +
+        "      if (p.x < uFrame.x && p.y < uFrame.y) {\n" +
+        "        float L = dot(texture2D(uHdr, p * uInvSize).rgb, vec3(0.2126, 0.7152, 0.0722));\n" +
+        "        s += vec2(L, L * L);\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "  gl_FragColor = vec4(s, 0.0, 1.0);\n" +
         "}\n";
 }
