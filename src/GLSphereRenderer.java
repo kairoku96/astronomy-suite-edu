@@ -8,94 +8,88 @@ import com.jogamp.opengl.GLEventListener;
 import com.jogamp.opengl.GLOffscreenAutoDrawable;
 import com.jogamp.opengl.GLProfile;
 
+import java.awt.Rectangle;
+import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
- * GPU sphere shader for the 2-D solar-system sim (Tier-2 "GLSL pipeline" enabler).
+ * GPU renderer for the bodies of the 3-D solar-system view.
  *
- * <p>This is a drop-in replacement for the per-pixel CPU shading in
- * {@code SolarSystemSimulation.drawTexturedSphere}: it renders one lit, textured
- * sphere <em>impostor</em> (a screen-space quad; the fragment shader ray-casts a unit
- * sphere, derives the surface normal + lat/lon, samples an equirectangular diffuse map,
- * and applies Lambert + ambient, Earth's cloud/night/ocean-glint layers, and true 3-D
- * eclipse shadows) into an off-screen FBO, then reads the window's RGBA raster back
- * into the very same {@code int[]} the CPU path fills. The caller blits it unchanged, so
- * compositing, positioning, atmosphere haloes and Saturn's rings are all untouched.</p>
+ * <p>A frame is recorded, then drawn in one GPU pass. While the view paints, every body is
+ * queued here in paint order instead of being drawn: a lit, textured sphere (a screen-space
+ * quad whose fragment shader ray-casts the unit sphere, derives the surface normal and
+ * latitude/longitude, samples the equirectangular maps and applies the lighting, Earth's
+ * cloud/night/ocean-glint layers and true 3-D eclipse shadows) or an atmospheric limb glow.
+ * {@link #end} then draws them all,
+ * in order, into a floating-point (high-range) framebuffer, maps that to display values in one
+ * pass, and reads back only the rectangles the bodies cover. The caller lays that under the
+ * rest of the frame; see {@code SolarSystemSimulation.beginGpuFrame}.</p>
  *
- * <p>The window is the part of the body's disc that is on screen, one fragment per device
- * pixel (see {@code SphereRaster}); the framebuffer grows to fit it. Maps are mipmapped and
- * sampled at one level of detail per body (chosen by the caller from the disc's size), which
- * also keeps the longitude seam free of the mip-level jump per-pixel derivatives would cause.</p>
+ * <p>Drawing into a high-range buffer means shading can produce values above white (a sunlit
+ * ocean glint, city lights, later a real-brightness Sun) and the display transform decides how
+ * they look. That transform is a plain clip for now, which reproduces the CPU path; a filmic
+ * curve belongs with lighting done in linear light, where its input means real radiance.</p>
  *
- * <p>Because the shading now runs in GLSL, it also exposes the "reserved" normal-map and
- * specular-map hooks: if {@code assets/textures/<key>_normal.jpg} / {@code _specular.jpg}
- * exist they are bound and used for real surface relief and specular highlights. Bodies
- * without those maps render identically to the CPU path, so the two can be compared
- * pixel-for-pixel via the {@code -Dsss.shot} harness.</p>
+ * <p>Maps are mipmapped and sampled at one level of detail per body (chosen by the caller from
+ * the disc's size), which keeps the longitude seam free of the mip-level jump per-pixel
+ * derivatives would cause. If {@code assets/textures/<key>_normal.jpg} / {@code _specular.jpg}
+ * exist they are used for surface relief and specular highlights.</p>
  *
- * <p>All GL work happens inside {@link #display} on whatever thread calls
- * {@link #shade} (the Swing EDT), driven by a queued request; there is no background
- * render thread. If an off-screen GL context cannot be created (no driver, headless
- * without GL, etc.) {@link #isAvailable()} stays false and the caller silently keeps the
- * CPU path.</p>
+ * <p>All GL work happens inside {@link #display}, on the thread that calls {@link #end} (the
+ * Swing EDT). If an off-screen GL context cannot be created (no driver, headless without GL,
+ * etc.) {@link #isAvailable()} stays false and the caller keeps the CPU path.</p>
  */
 final class GLSphereRenderer implements GLEventListener {
-
-    /** Initial framebuffer size; it grows to the largest window requested. */
-    private static final int INITIAL_SIZE = 1024;
-    private int fboW = INITIAL_SIZE, fboH = INITIAL_SIZE;
 
     private GLOffscreenAutoDrawable drawable;
     private boolean available = false;
     private boolean initFailed = false;
     private String lastError = null;
 
-    private int program = 0;
-    // Cached uniform locations.
-    private int uPole, uA, uB, uL, uSpin, uCloudSpin, uAmbient;
-    private int uEmissive, uEarth, uHasNight, uHasClouds, uOceanGlint, uHasNormal, uHasSpec;
-    private int uOccN, uOcc, uSunAlpha;
-    private int uScale, uOff, uRad;
-    private int uDiffuse, uNight, uClouds, uNormal, uSpec;
+    private Prog sphereProg, haloProg, displayProg;
 
     /** GL texture handles by cache key (diffuse keyed by body name; layers by their own key). */
     private final Map<String, Integer> texIds = new HashMap<>();
     /** GL ids and widths of the optional (_normal/_specular) maps that loaded. */
     private final Map<String, Integer> optionalIds = new HashMap<>();
     private final Map<String, Integer> optionalW = new HashMap<>();
-
-    /**
-     * Sample the bound optional map at the same level of detail as this body's diffuse map
-     * (shifted by their width ratio), so it too is free of the longitude-seam mip jump.
-     */
-    private void fixedLod(GL2 gl, int w) {
-        float lod = (float) Math.max(0, reqLod + Math.log((double) w / Math.max(1, reqTexW)) / Math.log(2));
-        gl.glTexParameterf(GL.GL_TEXTURE_2D, GL2.GL_TEXTURE_MIN_LOD, lod);
-        gl.glTexParameterf(GL.GL_TEXTURE_2D, GL2.GL_TEXTURE_MAX_LOD, lod);
-    }
     /** Keys we tried to load an optional (_normal/_specular) map for and failed — don't retry. */
     private final Map<String, Boolean> optionalTried = new HashMap<>();
 
-    // --- Queued render request (set by shade(), consumed by display()) --------------------
-    private int[] outPixels;      // destination ARGB raster (rows `reqStride` apart), the shared output buffer
-    private int reqW, reqH, reqStride;
-    private float reqScaleX, reqScaleY, reqOffX, reqOffY, reqRad;
-    private float reqLod, reqNightLod, reqCloudLod;
-    private String reqKey;
-    private int[] reqRGB; private int reqTexW, reqTexH;
-    private float[] reqPole, reqAvec, reqBvec, reqL;
-    private float reqSpin, reqCloudSpin, reqAmbient;
-    private boolean reqEmissive, reqEarth, reqOceanGlint;
-    private int[] reqNightRGB; private int reqNightW, reqNightH;
-    private int[] reqCloudRGB; private int reqCloudW, reqCloudH;
-    private float[] reqOcc; private int reqOccN; private float reqSunAlpha;
-    private boolean requestOk;
-    private ByteBuffer readBuf;   // reused readback buffer (fbo size * 4 bytes)
-    private IntBuffer readInts;   // int view of readBuf (packed ARGB)
-    private int[] scratch;        // reused int scratch for the row flip
+    // --- render targets: the high-range scene and its display-mapped copy (read back) -------
+    private int hdrFbo, hdrTex, ldrFbo, ldrTex, targetW, targetH;
+    private boolean hdrFloat;        // false if the driver refused a float colour buffer (then 8-bit)
+
+    // --- the frame being recorded -----------------------------------------------------------
+    private int frameW, frameH;
+    private final List<Object> items = new ArrayList<>();
+    private final List<Rectangle> readRects = new ArrayList<>();
+    private BufferedImage frame;     // TYPE_INT_ARGB_PRE, the read-back bodies layer
+    private boolean frameOk;
+    private int pbo;                 // pixel-pack buffer the frame is read back through
+    private long pboSize;
+
+    /** One lit, textured sphere (see {@link #sphere}). Frame coordinates are device pixels, y down. */
+    static final class Sphere {
+        int x0, y0, w, h;                    // the rectangle to shade
+        double cx, cy, radX, radY;           // disc centre and radii
+        String key; int[] rgb; int texW, texH; float lod;
+        double[] pole, a, b, light;          // view-space body frame and unit Sun direction
+        double spin, cloudSpin, ambient;
+        boolean emissive, earth, oceanGlint;
+        int[] nightRGB; int nightW, nightH; float nightLod;
+        int[] cloudRGB; int cloudW, cloudH; float cloudLod;
+        double[] occ; int occN; double sunAlpha;
+    }
+
+    private record HaloItem(int x0, int y0, int w, int h, double cx, double cy, double radX, double radY,
+                            SolarSystemSimulation.Halo halo) { }
 
     GLSphereRenderer() {
         try {
@@ -104,10 +98,10 @@ final class GLSphereRenderer implements GLEventListener {
             caps.setOnscreen(false);
             caps.setFBO(true);
             caps.setDoubleBuffered(false);
-            caps.setAlphaBits(8);          // need a real alpha channel for the readback
             caps.setDepthBits(0);
             GLDrawableFactory factory = GLDrawableFactory.getFactory(glp);
-            drawable = factory.createOffscreenAutoDrawable(null, caps, null, fboW, fboH);
+            // All drawing goes to our own framebuffers, so the drawable's own surface stays tiny.
+            drawable = factory.createOffscreenAutoDrawable(null, caps, null, 16, 16);
             drawable.addGLEventListener(this);
             drawable.display();            // realizes the context + runs init()
         } catch (Throwable t) {
@@ -129,33 +123,98 @@ final class GLSphereRenderer implements GLEventListener {
         available = false;
     }
 
-    // --- GLEventListener -------------------------------------------------------------------
+    // --- recording a frame ------------------------------------------------------------------
+
+    /** Start recording a frame of {@code w × h} device pixels. */
+    void begin(int w, int h) {
+        frameW = w; frameH = h;
+        items.clear();
+    }
+
+    /** Queue a lit, textured sphere. The caller must not change {@code s} afterwards. */
+    void sphere(Sphere s) {
+        if (s.w > 0 && s.h > 0 && s.rgb != null) items.add(s);
+    }
+
+    /** Queue an atmospheric limb glow over the rectangle (x0, y0, w, h), for a disc at (cx, cy). */
+    void halo(int x0, int y0, int w, int h, double cx, double cy, double radX, double radY,
+              SolarSystemSimulation.Halo halo) {
+        if (w > 0 && h > 0 && halo != null && halo.strength > 0)
+            items.add(new HaloItem(x0, y0, w, h, cx, cy, radX, radY, halo));
+    }
+
+    /**
+     * Draw the recorded frame. Returns the bodies layer (premultiplied ARGB, at least frame size)
+     * with {@code rects} set to the disjoint rectangles it covers — only those were drawn into the
+     * image this frame — or null if the GPU failed (the caller then draws with the CPU).
+     */
+    BufferedImage end(List<Rectangle> rects) {
+        rects.clear();
+        if (!isAvailable()) { items.clear(); return null; }
+        if (items.isEmpty()) return frame != null ? frame : (frame = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB_PRE));
+        // The rectangles to read back: the union of what each item covers, merged until disjoint
+        // (an overlap read twice would be laid over the background twice).
+        List<Rectangle> rs = new ArrayList<>();
+        Rectangle bounds = new Rectangle(0, 0, frameW, frameH);
+        for (Object it : items) {
+            Rectangle r = switch (it) {
+                case Sphere s -> new Rectangle(s.x0, s.y0, s.w, s.h);
+                case HaloItem hi -> new Rectangle(hi.x0(), hi.y0(), hi.w(), hi.h());
+                default -> null;
+            };
+            if (r != null) { r = r.intersection(bounds); if (!r.isEmpty()) rs.add(r); }
+        }
+        for (boolean merged = true; merged; ) {
+            merged = false;
+            outer:
+            for (int i = 0; i < rs.size(); i++) {
+                for (int j = i + 1; j < rs.size(); j++) {
+                    if (rs.get(i).intersects(rs.get(j))) {
+                        rs.set(i, rs.get(i).union(rs.get(j)));
+                        rs.remove(j);
+                        merged = true;
+                        break outer;
+                    }
+                }
+            }
+        }
+        if (frame == null || frame.getWidth() < frameW || frame.getHeight() < frameH)
+            frame = new BufferedImage(Math.max(frameW, frame == null ? 0 : frame.getWidth()),
+                    Math.max(frameH, frame == null ? 0 : frame.getHeight()), BufferedImage.TYPE_INT_ARGB_PRE);
+        readRects.clear();
+        readRects.addAll(rs);
+        frameOk = false;
+        try {
+            drawable.display();
+        } catch (Throwable t) {
+            lastError = t.toString();
+            available = false;
+        }
+        items.clear();
+        if (!frameOk) return null;
+        rects.addAll(rs);
+        return frame;
+    }
+
+    // --- GLEventListener --------------------------------------------------------------------
 
     @Override public void init(GLAutoDrawable d) {
         GL2 gl = d.getGL().getGL2();
         try {
-            program = buildProgram(gl, VERT_SRC, FRAG_SRC);
-            gl.glUseProgram(program);
-            uPole = loc(gl, "uPole"); uA = loc(gl, "uA"); uB = loc(gl, "uB"); uL = loc(gl, "uL");
-            uSpin = loc(gl, "uSpin"); uCloudSpin = loc(gl, "uCloudSpin"); uAmbient = loc(gl, "uAmbient");
-            uEmissive = loc(gl, "uEmissive"); uEarth = loc(gl, "uEarth");
-            uHasNight = loc(gl, "uHasNight"); uHasClouds = loc(gl, "uHasClouds");
-            uOceanGlint = loc(gl, "uOceanGlint"); uHasNormal = loc(gl, "uHasNormal"); uHasSpec = loc(gl, "uHasSpec");
-            uOccN = loc(gl, "uOccN"); uOcc = loc(gl, "uOcc"); uSunAlpha = loc(gl, "uSunAlpha");
-            uScale = loc(gl, "uScale"); uOff = loc(gl, "uOff"); uRad = loc(gl, "uRad");
-            uDiffuse = loc(gl, "uDiffuse"); uNight = loc(gl, "uNight"); uClouds = loc(gl, "uClouds");
-            uNormal = loc(gl, "uNormal"); uSpec = loc(gl, "uSpec");
-            // Fixed sampler->unit bindings.
-            gl.glUniform1i(uDiffuse, 0);
-            gl.glUniform1i(uNight, 1);
-            gl.glUniform1i(uClouds, 2);
-            gl.glUniform1i(uNormal, 3);
-            gl.glUniform1i(uSpec, 4);
+            sphereProg = new Prog(gl, VERT_SRC, SPHERE_FRAG);
+            haloProg = new Prog(gl, VERT_SRC, HALO_FRAG);
+            displayProg = new Prog(gl, VERT_SRC, DISPLAY_FRAG);
+            gl.glUseProgram(sphereProg.id);
+            gl.glUniform1i(sphereProg.u("uDiffuse"), 0);
+            gl.glUniform1i(sphereProg.u("uNight"), 1);
+            gl.glUniform1i(sphereProg.u("uClouds"), 2);
+            gl.glUniform1i(sphereProg.u("uNormal"), 3);
+            gl.glUniform1i(sphereProg.u("uSpec"), 4);
+            gl.glUseProgram(displayProg.id);
+            gl.glUniform1i(displayProg.u("uHdr"), 0);
             gl.glUseProgram(0);
             gl.glDisable(GL.GL_DEPTH_TEST);
-            gl.glDisable(GL.GL_BLEND);
             gl.glDisable(GL.GL_CULL_FACE);
-            ensureReadBuffers(fboW, fboH);
             available = true;
         } catch (Throwable t) {
             initFailed = true;
@@ -166,7 +225,8 @@ final class GLSphereRenderer implements GLEventListener {
 
     @Override public void dispose(GLAutoDrawable d) {
         GL2 gl = d.getGL().getGL2();
-        if (program != 0) { try { gl.glDeleteProgram(program); } catch (Throwable ignored) {} program = 0; }
+        for (Prog p : new Prog[]{sphereProg, haloProg, displayProg})
+            if (p != null) try { gl.glDeleteProgram(p.id); } catch (Throwable ignored) { }
         for (int id : texIds.values()) {
             try { gl.glDeleteTextures(1, new int[]{id}, 0); } catch (Throwable ignored) { }
         }
@@ -175,146 +235,189 @@ final class GLSphereRenderer implements GLEventListener {
 
     @Override public void reshape(GLAutoDrawable d, int x, int y, int w, int h) { }
 
-    /** Consume the queued render request (see {@link #shade}). */
+    /** Draw the recorded frame (see {@link #end}). */
     @Override public void display(GLAutoDrawable d) {
-        if (outPixels == null || program == 0) return;   // realization pass, no request queued
+        if (readRects.isEmpty() || sphereProg == null) return;   // realization pass, no frame recorded
         GL2 gl = d.getGL().getGL2();
-        int w = reqW, h = reqH;
+        int W = frameW, H = frameH;
+        ensureTargets(gl, W, H);
 
-        gl.glViewport(0, 0, w, h);
+        // 1. Every body, in paint order, composited (premultiplied "over") into the high-range buffer.
+        gl.glBindFramebuffer(GL.GL_FRAMEBUFFER, hdrFbo);
+        gl.glViewport(0, 0, W, H);
+        gl.glDisable(GL.GL_SCISSOR_TEST);
         gl.glClearColor(0f, 0f, 0f, 0f);
         gl.glClear(GL.GL_COLOR_BUFFER_BIT);
-        gl.glUseProgram(program);
-
-        // Diffuse (unit 0) — always present.
-        bindTexture(gl, GL.GL_TEXTURE0, reqKey, reqRGB, reqTexW, reqTexH, reqLod);
-        // Optional relief/specular maps for this body (dormant until the files exist).
-        int nrm = reqEmissive ? 0 : optionalTexture(gl, GL.GL_TEXTURE3, reqKey + "_normal", reqKey + "_normal.jpg");
-        int spc = reqEmissive ? 0 : optionalTexture(gl, GL.GL_TEXTURE4, reqKey + "_specular", reqKey + "_specular.jpg");
-
-        int hasNight = 0, hasClouds = 0;
-        if (reqEarth && reqNightRGB != null) { bindTexture(gl, GL.GL_TEXTURE1, "earth_night", reqNightRGB, reqNightW, reqNightH, reqNightLod); hasNight = 1; }
-        if (reqEarth && reqCloudRGB != null) { bindTexture(gl, GL.GL_TEXTURE2, "earth_clouds", reqCloudRGB, reqCloudW, reqCloudH, reqCloudLod); hasClouds = 1; }
-
-        gl.glUniform3f(uPole, reqPole[0], reqPole[1], reqPole[2]);
-        gl.glUniform3f(uA, reqAvec[0], reqAvec[1], reqAvec[2]);
-        gl.glUniform3f(uB, reqBvec[0], reqBvec[1], reqBvec[2]);
-        gl.glUniform3f(uL, reqL[0], reqL[1], reqL[2]);
-        gl.glUniform1f(uSpin, reqSpin);
-        gl.glUniform1f(uCloudSpin, reqCloudSpin);
-        gl.glUniform1f(uAmbient, reqAmbient);
-        gl.glUniform1i(uEmissive, reqEmissive ? 1 : 0);
-        gl.glUniform1i(uEarth, reqEarth ? 1 : 0);
-        gl.glUniform1i(uHasNight, hasNight);
-        gl.glUniform1i(uHasClouds, hasClouds);
-        gl.glUniform1i(uOceanGlint, reqOceanGlint ? 1 : 0);
-        gl.glUniform1i(uHasNormal, nrm);
-        gl.glUniform1i(uHasSpec, spc);
-        gl.glUniform1i(uOccN, reqOccN);
-        gl.glUniform1f(uSunAlpha, reqSunAlpha);
-        if (reqOccN > 0) gl.glUniform4fv(uOcc, reqOccN, reqOcc, 0);
-        gl.glUniform2f(uScale, reqScaleX, reqScaleY);
-        gl.glUniform2f(uOff, reqOffX, reqOffY);
-        gl.glUniform1f(uRad, reqRad);
-
-        gl.glBegin(GL2.GL_QUADS);
-        gl.glVertex2f(-1f, -1f);
-        gl.glVertex2f( 1f, -1f);
-        gl.glVertex2f( 1f,  1f);
-        gl.glVertex2f(-1f,  1f);
-        gl.glEnd();
-        gl.glUseProgram(0);
-
-        // Read back the n x n frame directly as packed ARGB ints: BGRA + UNSIGNED_INT_8_8_8_8_REV
-        // yields 0xAARRGGBB on little-endian, i.e. Java's TYPE_INT_ARGB layout, with no per-channel
-        // unpacking. GL is bottom-up, so copy rows in reverse into the destination (one arraycopy
-        // per row rather than four bounds-checked byte reads per pixel — the hot cost).
-        readBuf.clear();
-        gl.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1);
-        gl.glReadPixels(0, 0, w, h, GL2.GL_BGRA, GL2.GL_UNSIGNED_INT_8_8_8_8_REV, readBuf);
-        readInts.clear();
-        readInts.get(scratch, 0, w * h);        // bulk copy the packed ints out of the direct buffer
-        int[] out = outPixels;
-        for (int iy = 0; iy < h; iy++) {
-            System.arraycopy(scratch, (h - 1 - iy) * w, out, iy * reqStride, w);   // flip vertical
+        gl.glEnable(GL.GL_BLEND);
+        gl.glBlendFunc(GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA);
+        for (Object it : items) {
+            switch (it) {
+                case Sphere s -> drawSphere(gl, s, H);
+                case HaloItem hi -> drawHalo(gl, hi, H);
+                default -> { }
+            }
         }
-        requestOk = true;
+        gl.glDisable(GL.GL_BLEND);
+
+        // 2. Display transform into the 8-bit target, over just the rectangles to read back.
+        gl.glBindFramebuffer(GL.GL_FRAMEBUFFER, ldrFbo);
+        gl.glViewport(0, 0, W, H);
+        gl.glUseProgram(displayProg.id);
+        gl.glActiveTexture(GL.GL_TEXTURE0);
+        gl.glBindTexture(GL.GL_TEXTURE_2D, hdrTex);
+        gl.glUniform2f(displayProg.u("uInvSize"), 1f / targetW, 1f / targetH);
+        for (Rectangle r : readRects) quad(gl, r.x, r.y, r.x + r.width, r.y + r.height, W, H);
+
+        // 3. Read the rectangles back as packed ARGB: BGRA + UNSIGNED_INT_8_8_8_8_REV is
+        // 0xAARRGGBB on little-endian, Java's int layout. GL rows count up, so flip them.
+        // All the rectangles go into one pixel-pack buffer, which the driver fills by DMA, and
+        // are then copied out of it mapped — much faster than glReadPixels into client memory
+        // (on an integrated GPU, about 3× for a full frame).
+        int[] out = ((DataBufferInt) frame.getRaster().getDataBuffer()).getData();
+        int stride = frame.getWidth();
+        long total = 0;
+        for (Rectangle r : readRects) total += (long) r.width * r.height * 4;
+        gl.glPixelStorei(GL.GL_PACK_ALIGNMENT, 4);
+        if (pbo == 0) { int[] b = new int[1]; gl.glGenBuffers(1, b, 0); pbo = b[0]; }
+        gl.glBindBuffer(GL2.GL_PIXEL_PACK_BUFFER, pbo);
+        if (total > pboSize) {
+            pboSize = Math.max(total, pboSize * 3 / 2);
+            gl.glBufferData(GL2.GL_PIXEL_PACK_BUFFER, pboSize, null, GL2.GL_STREAM_READ);
+        }
+        long off = 0;
+        for (Rectangle r : readRects) {
+            gl.glReadPixels(r.x, H - r.y - r.height, r.width, r.height, GL2.GL_BGRA, GL2.GL_UNSIGNED_INT_8_8_8_8_REV, off);
+            off += (long) r.width * r.height * 4;
+        }
+        ByteBuffer mapped = gl.glMapBuffer(GL2.GL_PIXEL_PACK_BUFFER, GL2.GL_READ_ONLY);
+        if (mapped != null) {
+            IntBuffer px = mapped.order(java.nio.ByteOrder.nativeOrder()).asIntBuffer();
+            int base = 0;
+            for (Rectangle r : readRects) {
+                for (int iy = 0; iy < r.height; iy++) {      // GL rows count up: flip
+                    px.position(base + (r.height - 1 - iy) * r.width);
+                    px.get(out, (r.y + iy) * stride + r.x, r.width);
+                }
+                base += r.width * r.height;
+            }
+            gl.glUnmapBuffer(GL2.GL_PIXEL_PACK_BUFFER);
+        }
+        gl.glBindBuffer(GL2.GL_PIXEL_PACK_BUFFER, 0);
+        gl.glUseProgram(0);
+        gl.glBindFramebuffer(GL.GL_FRAMEBUFFER, gl.getDefaultDrawFramebuffer());
+        if (mapped == null) { lastError = "could not map the read-back buffer"; return; }
+        frameOk = true;
+    }
+
+    /** A quad over frame pixels [x0, x1) × [y0, y1) (y down), with texture coords 0..1 from its top-left. */
+    private static void quad(GL2 gl, double x0, double y0, double x1, double y1, int W, int H) {
+        float l = (float) (x0 / W * 2 - 1), r = (float) (x1 / W * 2 - 1);
+        float t = (float) (1 - y0 / H * 2), b = (float) (1 - y1 / H * 2);
+        gl.glBegin(GL2.GL_QUADS);
+        gl.glTexCoord2f(0f, 1f); gl.glVertex2f(l, b);
+        gl.glTexCoord2f(1f, 1f); gl.glVertex2f(r, b);
+        gl.glTexCoord2f(1f, 0f); gl.glVertex2f(r, t);
+        gl.glTexCoord2f(0f, 0f); gl.glVertex2f(l, t);
+        gl.glEnd();
+    }
+
+    private void drawSphere(GL2 gl, Sphere s, int H) {
+        Prog p = sphereProg;
+        gl.glUseProgram(p.id);
+        bindTexture(gl, GL.GL_TEXTURE0, s.key, s.rgb, s.texW, s.texH, s.lod);
+        int nrm = s.emissive ? 0 : optionalTexture(gl, GL.GL_TEXTURE3, s.key + "_normal", s.key + "_normal.jpg", s);
+        int spc = s.emissive ? 0 : optionalTexture(gl, GL.GL_TEXTURE4, s.key + "_specular", s.key + "_specular.jpg", s);
+        int hasNight = 0, hasClouds = 0;
+        if (s.earth && s.nightRGB != null) { bindTexture(gl, GL.GL_TEXTURE1, "earth_night", s.nightRGB, s.nightW, s.nightH, s.nightLod); hasNight = 1; }
+        if (s.earth && s.cloudRGB != null) { bindTexture(gl, GL.GL_TEXTURE2, "earth_clouds", s.cloudRGB, s.cloudW, s.cloudH, s.cloudLod); hasClouds = 1; }
+        gl.glActiveTexture(GL.GL_TEXTURE0);
+
+        gl.glUniform3f(p.u("uPole"), (float) s.pole[0], (float) s.pole[1], (float) s.pole[2]);
+        gl.glUniform3f(p.u("uA"), (float) s.a[0], (float) s.a[1], (float) s.a[2]);
+        gl.glUniform3f(p.u("uB"), (float) s.b[0], (float) s.b[1], (float) s.b[2]);
+        gl.glUniform3f(p.u("uL"), (float) s.light[0], (float) s.light[1], (float) s.light[2]);
+        gl.glUniform1f(p.u("uSpin"), (float) s.spin);
+        gl.glUniform1f(p.u("uCloudSpin"), (float) s.cloudSpin);
+        gl.glUniform1f(p.u("uAmbient"), (float) s.ambient);
+        gl.glUniform1i(p.u("uEmissive"), s.emissive ? 1 : 0);
+        gl.glUniform1i(p.u("uEarth"), s.earth ? 1 : 0);
+        gl.glUniform1i(p.u("uHasNight"), hasNight);
+        gl.glUniform1i(p.u("uHasClouds"), hasClouds);
+        gl.glUniform1i(p.u("uOceanGlint"), s.oceanGlint ? 1 : 0);
+        gl.glUniform1i(p.u("uHasNormal"), nrm);
+        gl.glUniform1i(p.u("uHasSpec"), spc);
+        int occN = s.occ == null ? 0 : Math.min(s.occN, 8);
+        gl.glUniform1i(p.u("uOccN"), occN);
+        gl.glUniform1f(p.u("uSunAlpha"), (float) s.sunAlpha);
+        if (occN > 0) {
+            float[] o = new float[occN * 4];
+            for (int k = 0; k < o.length; k++) o[k] = (float) s.occ[k];
+            gl.glUniform4fv(p.u("uOcc"), occN, o, 0);
+        }
+        discMapping(gl, p, s.cx, s.cy, s.radX, s.radY, H);
+        gl.glUniform1f(p.u("uRad"), (float) (0.5 * (s.radX + s.radY)));
+        quad(gl, s.x0, s.y0, s.x0 + s.w, s.y0 + s.h, frameW, H);
     }
 
     /**
-     * Shade one sphere on the GPU into a {@code w × h} window of {@code out} (rows
-     * {@code stride} apart), exactly as the CPU path would. Fragment (i, j) of the window maps
-     * onto the unit disc at {@code (i+½, j+½)·scale + off} (GL rows count up from the bottom);
-     * {@code rad} is the disc radius in window pixels, for the anti-aliased limb. Returns false
-     * if the GPU path is unavailable, in which case the caller falls back to CPU shading.
-     *
-     * @param lod                 mip level (fractional) to sample each map at
-     * @param pole/avec/bvec      view-space body frame (from {@code bodyFrame()})
-     * @param lightDir            unit Sun direction in the view frame
-     * @param occ                 flat {x,y,z,radius}*occN eclipse occluders (receiver-radius units), or null
+     * Fragment → unit disc: {@code P = gl_FragCoord.xy · uScale + uOff}, x right and y up from
+     * the disc centre, in radii. GL rows count up from the bottom of the frame.
      */
-    boolean shade(int[] out, int stride, int w, int h,
-                  double scaleX, double scaleY, double offX, double offY, double rad,
-                  String key, int[] rgb, int texW, int texH, float lod,
-                  double[] pole, double[] avec, double[] bvec, double[] lightDir,
-                  double spin, double cloudSpin, double ambient, boolean emissive,
-                  boolean earth,
-                  int[] nightRGB, int nightW, int nightH, float nightLod,
-                  int[] cloudRGB, int cloudW, int cloudH, float cloudLod,
-                  boolean oceanGlint,
-                  double[] occ, int occN, double sunAlpha) {
-        if (!isAvailable() || out == null || w < 1 || h < 1 || rgb == null) return false;
-        if (w > fboW || h > fboH) {
-            int nw = Math.max(w, fboW), nh = Math.max(h, fboH);
-            try { drawable.setSurfaceSize(nw, nh); }
-            catch (Throwable t) { lastError = t.toString(); return false; }
-            fboW = nw; fboH = nh;
-            ensureReadBuffers(nw, nh);
-        }
-        this.outPixels = out;
-        this.reqW = w; this.reqH = h; this.reqStride = stride;
-        this.reqScaleX = (float) scaleX; this.reqScaleY = (float) scaleY;
-        this.reqOffX = (float) offX; this.reqOffY = (float) offY; this.reqRad = (float) rad;
-        this.reqKey = key;
-        this.reqRGB = rgb; this.reqTexW = texW; this.reqTexH = texH; this.reqLod = lod;
-        this.reqPole = f3(pole); this.reqAvec = f3(avec); this.reqBvec = f3(bvec); this.reqL = f3(lightDir);
-        this.reqSpin = (float) spin; this.reqCloudSpin = (float) cloudSpin; this.reqAmbient = (float) ambient;
-        this.reqEmissive = emissive; this.reqEarth = earth; this.reqOceanGlint = oceanGlint;
-        this.reqNightRGB = nightRGB; this.reqNightW = nightW; this.reqNightH = nightH; this.reqNightLod = nightLod;
-        this.reqCloudRGB = cloudRGB; this.reqCloudW = cloudW; this.reqCloudH = cloudH; this.reqCloudLod = cloudLod;
-        this.reqSunAlpha = (float) sunAlpha;
-        int cappedOccN = Math.min(occN, 8);
-        this.reqOccN = cappedOccN;
-        if (cappedOccN > 0) {
-            this.reqOcc = new float[cappedOccN * 4];
-            for (int k = 0; k < cappedOccN * 4; k++) this.reqOcc[k] = (float) occ[k];
-        }
-        requestOk = false;
-        try {
-            drawable.display();
-        } catch (Throwable t) {
-            lastError = t.toString();
-            available = false;
-            this.outPixels = null;
-            return false;
-        }
-        this.outPixels = null;   // release the reference; request done
-        return requestOk;
+    private static void discMapping(GL2 gl, Prog p, double cx, double cy, double radX, double radY, int H) {
+        double ix = 1.0 / radX, iy = 1.0 / radY;
+        gl.glUniform2f(p.u("uScale"), (float) ix, (float) iy);
+        gl.glUniform2f(p.u("uOff"), (float) (-cx * ix), (float) (-(H - cy) * iy));
     }
 
-    /** Readback buffers for a framebuffer of {@code w × h}. */
-    private void ensureReadBuffers(int w, int h) {
-        if (scratch != null && scratch.length >= w * h) return;
-        readBuf = Buffers.newDirectByteBuffer(w * h * 4);
-        readInts = readBuf.asIntBuffer();
-        scratch = new int[w * h];
+    private void drawHalo(GL2 gl, HaloItem hi, int H) {
+        Prog p = haloProg;
+        SolarSystemSimulation.Halo h = hi.halo();
+        gl.glUseProgram(p.id);
+        discMapping(gl, p, hi.cx(), hi.cy(), hi.radX(), hi.radY(), H);
+        gl.glUniform3f(p.u("uTint"), h.tr, h.tg, h.tb);
+        gl.glUniform1f(p.u("uStrength"), (float) h.strength);
+        gl.glUniform1f(p.u("uH"), (float) h.H);
+        gl.glUniform1f(p.u("uInnerW"), (float) h.innerW);
+        gl.glUniform1f(p.u("uExt"), (float) h.ext);
+        gl.glUniform2f(p.u("uLs"), (float) h.lsx, (float) h.lsy);
+        quad(gl, hi.x0(), hi.y0(), hi.x0() + hi.w(), hi.y0() + hi.h(), frameW, H);
     }
 
-    // --- helpers ---------------------------------------------------------------------------
+    /** The high-range scene buffer and the 8-bit display buffer, at least {@code w × h}. */
+    private void ensureTargets(GL2 gl, int w, int h) {
+        if (hdrFbo != 0 && targetW >= w && targetH >= h) return;
+        int nw = Math.max(w, targetW), nh = Math.max(h, targetH);
+        if (hdrFbo != 0) {
+            gl.glDeleteFramebuffers(2, new int[]{hdrFbo, ldrFbo}, 0);
+            gl.glDeleteTextures(2, new int[]{hdrTex, ldrTex}, 0);
+        }
+        int[] f = new int[2], t = new int[2];
+        gl.glGenFramebuffers(2, f, 0);
+        gl.glGenTextures(2, t, 0);
+        hdrFbo = f[0]; ldrFbo = f[1]; hdrTex = t[0]; ldrTex = t[1];
+        // RGBA16F where the driver has it (any GL 3 class GPU); 8-bit otherwise, which still works
+        // but clips at white before the display transform.
+        hdrFloat = attach(gl, hdrFbo, hdrTex, GL_RGBA16F, GL.GL_FLOAT, nw, nh);
+        if (!hdrFloat && !attach(gl, hdrFbo, hdrTex, GL.GL_RGBA8, GL.GL_UNSIGNED_BYTE, nw, nh))
+            throw new IllegalStateException("framebuffer incomplete");
+        if (!attach(gl, ldrFbo, ldrTex, GL.GL_RGBA8, GL.GL_UNSIGNED_BYTE, nw, nh))
+            throw new IllegalStateException("framebuffer incomplete");
+        targetW = nw; targetH = nh;
+    }
 
-    private static float[] f3(double[] v) { return new float[]{(float) v[0], (float) v[1], (float) v[2]}; }
+    private static final int GL_RGBA16F = 0x881A;
 
-    private int loc(GL2 gl, String name) { return gl.glGetUniformLocation(program, name); }
+    private static boolean attach(GL2 gl, int fbo, int tex, int internal, int type, int w, int h) {
+        gl.glBindTexture(GL.GL_TEXTURE_2D, tex);
+        gl.glTexImage2D(GL.GL_TEXTURE_2D, 0, internal, w, h, 0, GL.GL_RGBA, type, null);
+        gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST);
+        gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST);
+        gl.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo);
+        gl.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, tex, 0);
+        return gl.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) == GL.GL_FRAMEBUFFER_COMPLETE;
+    }
+
+    // --- textures ---------------------------------------------------------------------------
 
     /**
      * Bind (uploading + caching on first use) an ARGB texture to {@code texUnit}, with its mip
@@ -332,6 +435,7 @@ final class GLSphereRenderer implements GLEventListener {
             id = ids[0];
             gl.glBindTexture(GL.GL_TEXTURE_2D, id);
             ByteBuffer buf = argbToRGBA(argb, w, h);
+            gl.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1);
             gl.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, buf);
             boolean mips = false;
             try { gl.glGenerateMipmap(GL.GL_TEXTURE_2D); mips = true; } catch (Throwable ignored) { }
@@ -350,16 +454,26 @@ final class GLSphereRenderer implements GLEventListener {
     }
 
     /**
+     * Sample an optional map at the same level of detail as its body's diffuse map (shifted by
+     * their width ratio), so it too is free of the longitude-seam mip jump.
+     */
+    private static void fixedLod(GL2 gl, int w, Sphere s) {
+        float lod = (float) Math.max(0, s.lod + Math.log((double) w / Math.max(1, s.texW)) / Math.log(2));
+        gl.glTexParameterf(GL.GL_TEXTURE_2D, GL2.GL_TEXTURE_MIN_LOD, lod);
+        gl.glTexParameterf(GL.GL_TEXTURE_2D, GL2.GL_TEXTURE_MAX_LOD, lod);
+    }
+
+    /**
      * Bind an optional {@code assets/textures/<file>} map (normal/specular) to {@code texUnit}
      * if it exists on disk, returning 1 when bound (so the shader enables the feature) else 0.
      * Failures are remembered so the file is probed only once.
      */
-    private int optionalTexture(GL2 gl, int texUnit, String cacheKey, String fileName) {
+    private int optionalTexture(GL2 gl, int texUnit, String cacheKey, String fileName, Sphere s) {
         Integer have = optionalIds.get(cacheKey);
         if (have != null) {
             gl.glActiveTexture(texUnit);
             gl.glBindTexture(GL.GL_TEXTURE_2D, have);
-            fixedLod(gl, optionalW.get(cacheKey));
+            fixedLod(gl, optionalW.get(cacheKey), s);
             return 1;
         }
         if (Boolean.TRUE.equals(optionalTried.get(cacheKey))) return 0;
@@ -367,14 +481,14 @@ final class GLSphereRenderer implements GLEventListener {
         java.io.File f = Assets.file("textures/" + fileName);
         if (!f.isFile()) return 0;
         try {
-            java.awt.image.BufferedImage img = javax.imageio.ImageIO.read(f);
+            BufferedImage img = javax.imageio.ImageIO.read(f);
             if (img == null) return 0;
             int w = img.getWidth(), h = img.getHeight();
             int[] px = img.getRGB(0, 0, w, h, null, 0, w);
             bindTexture(gl, texUnit, cacheKey, px, w, h, -1);
             optionalIds.put(cacheKey, texIds.get(cacheKey + "@" + w + "x" + h));
             optionalW.put(cacheKey, w);
-            fixedLod(gl, w);
+            fixedLod(gl, w, s);
             return 1;
         } catch (Exception e) {
             return 0;
@@ -393,6 +507,19 @@ final class GLSphereRenderer implements GLEventListener {
         }
         buf.flip();
         return buf;
+    }
+
+    // --- shader programs --------------------------------------------------------------------
+
+    /** A linked program and its uniform locations, looked up once each. */
+    private static final class Prog {
+        final int id;
+        private final Map<String, Integer> locs = new HashMap<>();
+        private final GL2 gl;
+
+        Prog(GL2 gl, String vs, String fs) { this.gl = gl; this.id = buildProgram(gl, vs, fs); }
+
+        int u(String name) { return locs.computeIfAbsent(name, n -> gl.glGetUniformLocation(id, n)); }
     }
 
     private static int buildProgram(GL2 gl, String vs, String fs) {
@@ -432,25 +559,26 @@ final class GLSphereRenderer implements GLEventListener {
         return s;
     }
 
-    // --- shaders (GLSL 1.20, matches the project's GL2 profile) ----------------------------
+    // --- shaders (GLSL 1.20, matches the project's GL2 profile) -----------------------------
+    // Every program writes premultiplied colour: the frame is composited with "over" as
+    // (ONE, ONE_MINUS_SRC_ALPHA).
 
     private static final String VERT_SRC =
         "#version 120\n" +
-        "varying vec2 vP;\n" +
-        "void main(){ vP = gl_Vertex.xy; gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0); }\n";
+        "varying vec2 vT;\n" +
+        "void main(){ vT = gl_MultiTexCoord0.xy; gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0); }\n";
 
-    private static final String FRAG_SRC =
+    private static final String SPHERE_FRAG =
         "#version 120\n" +
         "const float PI = 3.14159265358979;\n" +
-        "varying vec2 vP;\n" +
         "uniform sampler2D uDiffuse, uNight, uClouds, uNormal, uSpec;\n" +
         "uniform vec3 uPole, uA, uB, uL;\n" +
         "uniform float uSpin, uCloudSpin, uAmbient;\n" +
         "uniform int uEmissive, uEarth, uHasNight, uHasClouds, uOceanGlint, uHasNormal, uHasSpec, uOccN;\n" +
         "uniform vec4 uOcc[8];\n" +
         "uniform float uSunAlpha;\n" +   // Sun's angular radius (rad) as seen from the receiver
-        "uniform vec2 uScale, uOff;\n" +  // window pixel -> unit disc
-        "uniform float uRad;\n" +         // disc radius in window pixels (limb coverage)
+        "uniform vec2 uScale, uOff;\n" +  // frame pixel -> unit disc
+        "uniform float uRad;\n" +         // disc radius in device pixels (limb coverage)
         // Mirror of SolarSystemSimulation.eclipseFactor: the Sun is an extended disc, so the
         // shadow is 1 - (fraction of the Sun's disc the occluder covers). This makes the umbra
         // shrink to a thin track (total), leave a bright ring (annular), or dim softly (partial).
@@ -499,7 +627,7 @@ final class GLSphereRenderer implements GLEventListener {
         "  float u = fract(0.5 + (lon - uSpin) / (2.0*PI));\n" +   // prime meridian at frame lon uSpin
         "  float v = 0.5 - lat/PI;\n" +
         "  vec3 base = texture2D(uDiffuse, vec2(u, v)).rgb;\n" +
-        "  if (uEmissive == 1){ gl_FragColor = vec4(base, cov); return; }\n" +
+        "  if (uEmissive == 1){ gl_FragColor = vec4(base*cov, cov); return; }\n" +
         // Optional normal map for real surface relief (dormant unless a *_normal map exists).
         "  vec3 Nsh = N;\n" +
         "  if (uHasNormal == 1){\n" +
@@ -524,7 +652,7 @@ final class GLSphereRenderer implements GLEventListener {
         "      float sp = pow(max(0.0, dot(Nsh, H)), 40.0) * texture2D(uSpec, vec2(u, v)).r;\n" +
         "      col += vec3(sp);\n" +
         "    }\n" +
-        "    gl_FragColor = vec4(min(col, vec3(1.0)), cov); return;\n" +
+        "    gl_FragColor = vec4(col*cov, cov); return;\n" +
         "  }\n" +
         // --- Earth: clouds over surface, then shade, then ocean glint + night lights ---
         "  vec3 s = base;\n" +
@@ -554,6 +682,47 @@ final class GLSphereRenderer implements GLEventListener {
         "      col += np * (1.7 * nightW);\n" +
         "    }\n" +
         "  }\n" +
-        "  gl_FragColor = vec4(min(col, vec3(1.0)), cov);\n" +
+        // Values above white are kept: the display pass decides how they look.
+        "  gl_FragColor = vec4(col*cov, cov);\n" +
+        "}\n";
+
+    /** Mirror of {@code SolarSystemSimulation.Halo.rows}: the thin scattering shell at the limb. */
+    private static final String HALO_FRAG =
+        "#version 120\n" +
+        "uniform vec2 uScale, uOff, uLs;\n" +
+        "uniform vec3 uTint;\n" +         // 0..255
+        "uniform float uStrength, uH, uInnerW, uExt;\n" +
+        "void main(){\n" +
+        "  vec2 P = gl_FragCoord.xy * uScale + uOff;\n" +
+        "  float r = length(P);\n" +
+        "  if (r > uExt) discard;\n" +
+        "  float dr = r - 1.0;\n" +       // signed distance from the limb
+        "  float density;\n" +
+        "  if (dr <= 0.0){ float t = -dr / uInnerW; density = t >= 1.0 ? 0.0 : 1.0 - t*t; }\n" +
+        "  else density = exp(-dr / uH);\n" +
+        "  if (density < 0.004) discard;\n" +
+        // Screen direction of this point from the centre (y down) against the Sun's.
+        "  float dt = r > 1e-6 ? (P.x*uLs.x - P.y*uLs.y) / r : 0.0;\n" +
+        "  float lit = 0.05 + 0.95*clamp(dt*0.5 + 0.5, 0.0, 1.0);\n" +
+        "  lit *= lit;\n" +
+        "  float a = clamp(density*lit*uStrength, 0.0, 1.0);\n" +
+        "  if (a < 0.003) discard;\n" +
+        "  float hot = min(1.0, density)*0.25;\n" +   // whiter at the very edge
+        "  vec3 c = floor(uTint + (255.0 - uTint)*hot) / 255.0;\n" +
+        "  a = floor(a*255.0) / 255.0;\n" +
+        "  gl_FragColor = vec4(c*a, a);\n" +
+        "}\n";
+
+    /**
+     * Display transform: high-range scene → 8-bit display values (premultiplied). A clip to
+     * white for now, which is exactly what the CPU path does; see the class comment.
+     */
+    private static final String DISPLAY_FRAG =
+        "#version 120\n" +
+        "uniform sampler2D uHdr;\n" +
+        "uniform vec2 uInvSize;\n" +
+        "void main(){\n" +
+        "  vec4 c = texture2D(uHdr, gl_FragCoord.xy * uInvSize);\n" +
+        "  gl_FragColor = vec4(clamp(c.rgb, 0.0, c.a), c.a);\n" +
         "}\n";
 }

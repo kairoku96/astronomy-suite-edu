@@ -333,9 +333,10 @@ final class AppWindow {
                 () -> panel.showClouds, v -> panel.showClouds = v));
         viewMenu.add(toggle(toggles, panel, "view.nightLights", "Earth night lights", KeyEvent.VK_I,
                 () -> panel.showNightLights, v -> panel.showNightLights = v));
-        // -Dsss.gpu on the command line wins over the saved choice.
-        viewMenu.add(toggle(toggles, panel, System.getProperty("sss.gpu") == null ? "view.gpu" : null,
-                "GPU sphere shader", KeyEvent.VK_G,
+        // -Dsss.cpu on the command line wins over the saved choice. (A new key: the old
+        // "view.gpu" saved the former default, off.)
+        viewMenu.add(toggle(toggles, panel, System.getProperty("sss.cpu") == null ? "view.gpuRender" : null,
+                "GPU rendering", KeyEvent.VK_G,
                 () -> panel.gpuSpheres, v -> {
                     if (v) {
                         GLSphereRenderer r = panel.gpuRenderer();

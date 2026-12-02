@@ -1,21 +1,21 @@
 # Build and run the Solar System simulation (src/SolarSystemSimulation.java and friends).
 #
-# The sim depends on JOGL (Tier-2 GPU sphere shader in GLSphereRenderer.java),
+# The sim depends on JOGL (the GPU renderer for the 3-D view in GLSphereRenderer.java),
 # so it is built/run with the jogl-all + gluegen classpath below.
 # It also uses `_ ->` unnamed variables (Java 22+), so it needs JDK 24, not the
 # system JDK 21.
 #
 # Usage:  ./run2d.ps1                 build + run (GUI)
 #         ./run2d.ps1 -BuildOnly      compile only
-#         ./run2d.ps1 -Gpu            run with the GPU sphere shader on from the start
+#         ./run2d.ps1 -Cpu            run with the bodies drawn on the CPU (the GPU is the default)
 #         ./run2d.ps1 -Shot out\dir   render the head-less showcase PNGs and exit
-#         ./run2d.ps1 -Shot out\dir -Gpu    ... with the GPU path (compare vs CPU)
-#         ./run2d.ps1 -Bench          time typical views, update + paint per frame (add -Gpu for the GPU path)
+#         ./run2d.ps1 -Shot out\dir -Cpu    ... with the CPU path (compare vs GPU)
+#         ./run2d.ps1 -Bench          time typical views, update + paint per frame (add -Cpu for the CPU path)
 #         ./run2d.ps1 -Pitch 30       start with the view tilted 30 deg off top-down
 #
 # In-app view tilt (reveals orbital inclination + out-of-plane oscillation): drag the mouse
 # vertically, or press [ / ] to tilt and \ to snap back to top-down.
-param([switch]$BuildOnly, [switch]$Gpu, [switch]$Bench, [string]$Shot, [double]$Pitch, [double]$Yaw)
+param([switch]$BuildOnly, [switch]$Cpu, [switch]$Bench, [string]$Shot, [double]$Pitch, [double]$Yaw)
 
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
@@ -47,7 +47,7 @@ if ($BuildOnly) { return }
 # Run from the project root so assets/textures/* resolve.
 Set-Location $root
 $props = @("--enable-native-access=ALL-UNNAMED")
-if ($Gpu)   { $props += "-Dsss.gpu=1" }
+if ($Cpu)   { $props += "-Dsss.cpu=1" }
 if ($Bench) { $props += "-Dsss.bench=1" }
 if ($Shot)  { $props += "-Dsss.shot=$Shot" }
 if ($Pitch) { $props += "-Dsss.pitch=$Pitch" }   # initial view tilt in degrees off top-down

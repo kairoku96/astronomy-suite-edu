@@ -1280,15 +1280,184 @@ public class SolarSystemSimulation extends JPanel
     /** Rotating cloud layer on bodies with a cloud map (Earth). */
     boolean showClouds = true;
     /**
-     * Tier-2 "GLSL pipeline": shade textured spheres on the GPU via {@link GLSphereRenderer}
-     * instead of the per-pixel CPU loop in {@link #drawTexturedSphere}. Off by default; the
-     * CPU path is always kept as a fallback (and used automatically if the GPU is unavailable).
-     * Enabled by key <b>G</b> / the View menu, or eagerly via {@code -Dsss.gpu}.
+     * Draw the bodies of the 3-D view on the GPU ({@link GLSphereRenderer}, one pass per frame;
+     * see {@link #beginGpuFrame}) instead of shading them per pixel on the CPU. On by default;
+     * the CPU path stays as the fallback, used automatically if no GL context can be made.
+     * Toggled by key <b>G</b> / the View menu; {@code -Dsss.cpu} starts on the CPU.
      */
-    boolean gpuSpheres = System.getProperty("sss.gpu") != null;
+    boolean gpuSpheres = System.getProperty("sss.cpu") == null;
     /** Lazily-created off-screen GPU sphere shader; null until first needed, then cached. */
     private GLSphereRenderer glSpheres;
     private boolean glSpheresTried = false;
+
+    /** The GPU frame being recorded while the 3-D view paints, or null when bodies draw directly. */
+    private GpuFrame gpuFrame;
+    /** A GPU frame's canvas: the sky, then the bodies and the overlay blended in (device pixels). */
+    private BufferedImage gpuCanvas;
+    /** A GPU frame's overlay: everything painted after the sky (device pixels, premultiplied). */
+    private BufferedImage gpuOverlay;
+    /** False if a frame stopped before blending (and so clearing) its overlay. */
+    private boolean gpuOverlayClean;
+    private final java.util.List<Rectangle> gpuRects = new ArrayList<>();
+
+    /** A frame being recorded: the screen it ends on (and its transform), its canvas and overlay. */
+    private record GpuFrame(Graphics2D screen, AffineTransform at, Graphics2D canvas, Graphics2D overlay,
+                            int[] canvasPx, int[] overlayPx, int w, int h, GLSphereRenderer gl) { }
+
+    /**
+     * Start recording the 3-D view's bodies for the GPU. The sky is painted next, into the
+     * returned canvas; {@link #toGpuOverlay} then switches to an overlay the size of the view for
+     * the rest of the scene, in which each body, when it is drawn, only clears its own disc —
+     * the body itself goes to the GPU. {@link #endGpuFrame} lays the GPU's bodies over the sky
+     * and the overlay over them, so whatever was painted before a body (its orbit line, a
+     * farther body's markers) stays hidden behind it, and whatever came after shows on top —
+     * the same back-to-front order as drawing everything in turn. Returns {@code screen}
+     * unchanged (draw directly, on the CPU) when the GPU is off or unavailable.
+     */
+    private Graphics2D beginGpuFrame(Graphics2D screen) {
+        gpuFrame = null;
+        if (!gpuSpheres) return screen;
+        GLSphereRenderer r = gpuRenderer();
+        if (r == null || !r.isAvailable()) { gpuSpheres = false; return screen; }
+        AffineTransform at = screen.getTransform();
+        if (at.getShearX() != 0 || at.getShearY() != 0 || at.getScaleX() <= 0 || at.getScaleY() <= 0) return screen;
+        double sx = at.getScaleX(), sy = at.getScaleY();
+        int dw = (int) Math.ceil(getWidth() * sx), dh = (int) Math.ceil(getHeight() * sy);
+        if (dw < 1 || dh < 1) return screen;
+        if (gpuCanvas == null || gpuCanvas.getWidth() != dw || gpuCanvas.getHeight() != dh) {
+            gpuCanvas = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
+            gpuOverlay = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_ARGB_PRE);
+            gpuOverlayClean = true;
+        }
+        int[] ov = ((DataBufferInt) gpuOverlay.getRaster().getDataBuffer()).getData();
+        if (!gpuOverlayClean) Arrays.fill(ov, 0);
+        gpuOverlayClean = false;
+        Graphics2D c = layerGraphics(gpuCanvas, screen, sx, sy), o = layerGraphics(gpuOverlay, screen, sx, sy);
+        r.begin(dw, dh);
+        gpuFrame = new GpuFrame(screen, at, c, o,
+                ((DataBufferInt) gpuCanvas.getRaster().getDataBuffer()).getData(), ov, dw, dh, r);
+        return c;
+    }
+
+    /** Graphics for a frame layer, set up like {@code screen} but drawing in the layer's own device pixels. */
+    private static Graphics2D layerGraphics(BufferedImage img, Graphics2D screen, double sx, double sy) {
+        Graphics2D g = img.createGraphics();
+        g.setRenderingHints(screen.getRenderingHints());
+        g.scale(sx, sy);
+        g.setClip(screen.getClip());
+        g.setFont(screen.getFont());
+        g.setPaint(screen.getPaint());
+        g.setStroke(screen.getStroke());
+        g.setBackground(screen.getBackground());
+        g.setComposite(screen.getComposite());
+        return g;
+    }
+
+    /** The sky is done: the rest of a GPU frame paints into its overlay (see {@link #beginGpuFrame}). */
+    private Graphics2D toGpuOverlay(Graphics2D g2) {
+        return gpuFrame != null ? gpuFrame.overlay() : g2;
+    }
+
+    /**
+     * Draw the recorded frame (see {@link #beginGpuFrame}) onto the screen and return the screen
+     * graphics to go on painting with. If the GPU fails, the frame's bodies are lost, the view
+     * switches to the CPU and repaints.
+     */
+    private Graphics2D endGpuFrame(Graphics2D g2) {
+        GpuFrame f = gpuFrame;
+        if (f == null) return g2;
+        gpuFrame = null;
+        f.canvas().dispose();
+        f.overlay().dispose();
+        BufferedImage bodies = f.gl().end(gpuRects);
+        int[] cv = f.canvasPx(), ov = f.overlayPx();
+        int w = f.w();
+        if (bodies != null) {
+            int[] bp = ((DataBufferInt) bodies.getRaster().getDataBuffer()).getData();
+            int bs = bodies.getWidth();
+            for (Rectangle r : gpuRects)
+                parallelRows(r.y, r.y + r.height, r.width, (y0, y1) -> blendOver(bp, bs, cv, w, r.x, r.x + r.width, y0, y1, false));
+        } else {
+            System.err.println("GPU frame failed, using the CPU path: " + f.gl().lastError());
+            gpuSpheres = false;
+            repaint();
+        }
+        parallelRows(0, f.h(), w, (y0, y1) -> blendOver(ov, w, cv, w, 0, w, y0, y1, true));
+        gpuOverlayClean = true;
+        Graphics2D s = f.screen();
+        s.setTransform(new AffineTransform());
+        s.drawImage(gpuCanvas, (int) Math.round(f.at().getTranslateX()), (int) Math.round(f.at().getTranslateY()), null);
+        s.setTransform(f.at());
+        return s;
+    }
+
+    /**
+     * Premultiplied {@code src} "over" opaque {@code dst} for columns [x0, x1) of rows [y0, y1);
+     * {@code clear} zeroes each source pixel once used (the overlay, ready for the next frame).
+     */
+    private static void blendOver(int[] src, int sStride, int[] dst, int dStride, int x0, int x1, int y0, int y1, boolean clear) {
+        for (int y = y0; y < y1; y++) {
+            int si = y * sStride + x0, di = y * dStride + x0;
+            for (int x = x0; x < x1; x++, si++, di++) {
+                int s = src[si];
+                if (s == 0) continue;
+                if (clear) src[si] = 0;
+                int a = s >>> 24;
+                if (a == 255) { dst[di] = s & 0xFFFFFF; continue; }
+                int d = dst[di], ia = 255 - a;
+                int r = ((s >> 16) & 0xFF) + (((d >> 16) & 0xFF) * ia + 127) / 255;
+                int g = ((s >> 8) & 0xFF) + (((d >> 8) & 0xFF) * ia + 127) / 255;
+                int b = (s & 0xFF) + ((d & 0xFF) * ia + 127) / 255;
+                dst[di] = (Math.min(255, r) << 16) | (Math.min(255, g) << 8) | Math.min(255, b);
+            }
+        }
+    }
+
+    /**
+     * Clear a body's disc (centre {@code cx, cy}, radii {@code radX, radY}, device pixels) out of
+     * the GPU frame's overlay, as painting it opaque over the overlay would: fully inside, and
+     * by the GPU's own edge coverage at the limb, so the two meet without a seam.
+     */
+    private void clearFromOverlay(double cx, double cy, double radX, double radY) {
+        GpuFrame f = gpuFrame;
+        int[] ov = f.overlayPx();
+        int w = f.w(), h = f.h();
+        double rad = 0.5 * (radX + radY), ix = 1.0 / radX, iy = 1.0 / radY;
+        double rIn = Math.max(0, 1 - 0.5 / rad), rOut = 1 + 0.5 / rad;     // coverage 1 inside rIn, 0 past rOut
+        int ya = Math.max(0, (int) Math.floor(cy - radY * rOut)), yb = Math.min(h, (int) Math.ceil(cy + radY * rOut) + 1);
+        if (ya >= yb) return;
+        parallelRows(ya, yb, (int) Math.min(w, 2 * radX + 2), (y0, y1) -> {
+            for (int y = y0; y < y1; y++) {
+                double ny = (y + 0.5 - cy) * iy, ny2 = ny * ny;
+                if (ny2 >= rOut * rOut) continue;
+                double ho = Math.sqrt(rOut * rOut - ny2) * radX;            // half-width of the touched span
+                int xa = Math.max(0, (int) Math.floor(cx - ho)), xb = Math.min(w, (int) Math.ceil(cx + ho) + 1);
+                double hi2 = rIn * rIn - ny2;
+                int fa = xb, fb = xb;                                         // [fa, fb): fully covered
+                if (hi2 > 0) {
+                    double hi = Math.sqrt(hi2) * radX;
+                    fa = Math.max(xa, (int) Math.ceil(cx - hi - 0.5));
+                    fb = Math.min(xb, (int) Math.floor(cx + hi - 0.5) + 1);
+                    if (fb < fa) fb = fa;
+                }
+                int row = y * w;
+                if (fb > fa) Arrays.fill(ov, row + fa, row + fb, 0);
+                for (int x = xa; x < xb; x++) {
+                    if (x >= fa && x < fb) { x = fb - 1; continue; }
+                    int p = ov[row + x];
+                    if (p == 0) continue;
+                    double nx = (x + 0.5 - cx) * ix;
+                    double cov = (1 - Math.sqrt(nx * nx + ny2)) * rad + 0.5;
+                    if (cov <= 0) continue;
+                    if (cov >= 1) { ov[row + x] = 0; continue; }
+                    int k = (int) ((1 - cov) * 256);
+                    int rb = (((p & 0x00FF00FF) * k) >>> 8) & 0x00FF00FF;
+                    int ag = (((p >>> 8) & 0x00FF00FF) * k) & 0xFF00FF00;
+                    ov[row + x] = ag | rb;
+                }
+            }
+        });
+    }
 
     /**
      * The GPU sphere renderer, created on first use. Returns null (and leaves
@@ -1913,6 +2082,7 @@ public class SolarSystemSimulation extends JPanel
 
         int cx = getWidth() / 2, cy = getHeight() / 2;
         pendingLabels.clear();   // collected during this paint, placed non-overlapping at the end
+        gpuFrame = null;         // (a frame cut short by an exception is dropped)
 
         // Google-Earth-style surface explorer takes over the whole canvas when active.
         if (earthExplorerActive) { drawEarthExplorer(g2); return; }
@@ -1922,6 +2092,10 @@ public class SolarSystemSimulation extends JPanel
             if (lessonActive()) lessonStudio.paintOverlay(g2, getWidth(), getHeight());
             return;
         }
+
+        // The bodies go to the GPU, if it is on: the sky into its canvas, the rest of the scene
+        // into an overlay laid over the bodies at the end (see beginGpuFrame).
+        g2 = beginGpuFrame(g2);
 
         // Deep-space background + starfield
         drawStarfield(g2, getWidth(), getHeight());
@@ -1952,6 +2126,9 @@ public class SolarSystemSimulation extends JPanel
             g2.fill(new Ellipse2D.Double(sunCX - glowR, sunCY - glowR, 2 * glowR, 2 * glowR));
             g2.setPaint(oldGlow);
         }
+
+        // From here on the scene paints into the GPU frame's overlay.
+        g2 = toGpuOverlay(g2);
 
         // Sun body: textured (emissive, slow equatorial spin) when a map exists,
         // otherwise a hot-core radial gradient.
@@ -2240,6 +2417,9 @@ public class SolarSystemSimulation extends JPanel
             missionPlayer.paintScene(g2);
             if (transferPlanner != null && transferPlanner.isVisible()) transferPlanner.paintScene(g2);
         }
+
+        // The scene is complete: draw its bodies and lay the overlay over them.
+        g2 = endGpuFrame(g2);
 
         // Place all collected body labels in one non-overlapping pass (over every body).
         drawPendingLabels(g2);
@@ -5125,36 +5305,42 @@ public class SolarSystemSimulation extends JPanel
         if (hln > 1e-9) { hlx /= hln; hly /= hln; hlz /= hln; }
 
         double[] fr = bodyFrame(pole);
+
+        // --- GPU: queue the same sphere (body frame, light, spin, Earth layers, eclipse
+        // occluders) for this frame's GPU pass, at full device resolution, and clear its disc
+        // out of the overlay so what was painted before it ends up behind it. Bodies without a
+        // *_normal/_specular map shade exactly as the CPU loop below does. ---
+        if (gpuFrame != null) {
+            double radDev = 0.5 * (radX + radY);                    // device pixels: the GPU shades every one
+            GLSphereRenderer.Sphere s = new GLSphereRenderer.Sphere();
+            s.x0 = win.x0; s.y0 = win.y0; s.w = win.w; s.h = win.h;
+            s.cx = win.cx; s.cy = win.cy; s.radX = radX; s.radY = radY;
+            TexLevel top = texFinest(key, radDev);
+            s.key = key; s.rgb = top.px(); s.texW = top.w(); s.texH = top.h(); s.lod = lod(top, radDev);
+            s.pole = new double[]{fr[0], fr[1], fr[2]};
+            s.a = new double[]{fr[3], fr[4], fr[5]};
+            s.b = new double[]{fr[6], fr[7], fr[8]};
+            s.light = L;
+            s.spin = spin; s.cloudSpin = cloudSpin; s.ambient = ambient;
+            s.emissive = emissive; s.earth = earthLike; s.oceanGlint = oceanGlint;
+            if (night != null) {
+                TexLevel t = texFinest("earth_night", radDev);
+                s.nightRGB = t.px(); s.nightW = t.w(); s.nightH = t.h(); s.nightLod = lod(t, radDev);
+            }
+            if (clouds != null) {
+                TexLevel t = texFinest("earth_clouds", radDev);
+                s.cloudRGB = t.px(); s.cloudW = t.w(); s.cloudH = t.h(); s.cloudLod = lod(t, radDev);
+            }
+            s.occ = doShadows ? occ : null; s.occN = doShadows ? occN : 0; s.sunAlpha = sunAlpha;
+            gpuFrame.gl().sphere(s);
+            if (halo != null) gpuFrame.gl().halo(win.x0, win.y0, win.w, win.h, win.cx, win.cy, radX, radY, halo);
+            clearFromOverlay(win.cx, win.cy, radX, radY);
+            return true;
+        }
+
         int[] out = SphereRaster.raster(win.rw, win.rh);
         int stride = SphereRaster.stride();
-
-        // --- Tier-2 GPU path: shade the same window in GLSL and read it back into the raster
-        // the CPU loop fills, then fall through to the same blit. Uses the same body frame,
-        // light dir, spin, Earth layers and eclipse occluders, so the result matches the CPU
-        // path (bodies without a *_normal/_specular map look identical). Falls back to CPU if
-        // the GPU is off or unavailable. ---
-        boolean gpuFilled = false;
-        if (gpuSpheres) {
-            GLSphereRenderer r = gpuRenderer();
-            if (r != null && r.isAvailable()) {
-                TexLevel top = texFinest(key, rad);
-                TexLevel nTop = night != null ? texFinest("earth_night", rad) : null;
-                TexLevel cTop = clouds != null ? texFinest("earth_clouds", rad) : null;
-                double invRx = 1.0 / radX, invRy = 1.0 / radY;
-                gpuFilled = r.shade(out, stride, win.rw, win.rh,
-                        win.step * invRx, win.step * invRy,
-                        (win.x0 - win.cx) * invRx, -(win.y0 + win.rh * win.step - win.cy) * invRy, rad,
-                        key, top.px(), top.w(), top.h(), lod(top, rad),
-                        new double[]{fr[0], fr[1], fr[2]},
-                        new double[]{fr[3], fr[4], fr[5]},
-                        new double[]{fr[6], fr[7], fr[8]}, L,
-                        spin, cloudSpin, ambient, emissive, earthLike,
-                        nTop != null ? nTop.px() : null, nTop != null ? nTop.w() : 0, nTop != null ? nTop.h() : 0, nTop != null ? lod(nTop, rad) : 0,
-                        cTop != null ? cTop.px() : null, cTop != null ? cTop.w() : 0, cTop != null ? cTop.h() : 0, cTop != null ? lod(cTop, rad) : 0,
-                        oceanGlint, occ, doShadows ? occN : 0, sunAlpha);
-            }
-        }
-        if (!gpuFilled) {
+        {
             TexLevel t = texLevel(key, rad);
             SphereShader sh = new SphereShader();
             sh.out = out; sh.stride = stride; sh.win = win;
@@ -5553,6 +5739,8 @@ public class SolarSystemSimulation extends JPanel
         double half = pr * halo.ext;
         SphereRaster.Window win = SphereRaster.window(g2, px, py, half, half, getWidth(), getHeight());
         if (win == null) return;
+        // (Drawn here even in a GPU frame: it goes over a body shaded on the CPU, Saturn, which
+        // is in the overlay, so the glow must be too to stay on top of it.)
         int[] out = SphereRaster.raster(win.rw, win.rh);
         int stride = SphereRaster.stride();
         for (int y = 0; y < win.rh; y++) Arrays.fill(out, y * stride, y * stride + win.rw, 0);

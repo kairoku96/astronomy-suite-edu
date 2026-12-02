@@ -11,8 +11,8 @@ hands-on, animated 3-D astronomy lessons.
 
 ![Sky from Earth: a winter evening over Greenwich, 2025-01-20](docs/img/sky_orion.png)
 
-The app is a Swing program with a GPU sphere shader (`GLSphereRenderer`) for
-textured planets. The planets, dwarf planets, comets and asteroids move under their
+The app is a Swing program whose 3-D view draws its planets, moons and Sun on the GPU
+(`GLSphereRenderer`, one pass per frame), with a CPU fallback. The planets, dwarf planets, comets and asteroids move under their
 **mutual gravity**, integrated by a symplectic Wisdom–Holman map from JPL Horizons
 initial conditions; every moon is on its real orbit; and the whole scene sits in front
 of the **real star field** (Yale Bright Star Catalogue + Milky Way). The Moon follows the
@@ -53,7 +53,7 @@ The wrapper needs no local Gradle install and auto-provisions a matching JDK:
 
 ```bash
 ./gradlew run                 # build + run (GUI)
-./gradlew run -Pgpu           # GPU sphere shader on from the start
+./gradlew run -Pcpu           # draw the bodies on the CPU instead of the GPU
 ./gradlew run -Pshot=out/dir  # render the head-less showcase PNGs, then exit
 ./gradlew run -Pbench         # time typical views (update + paint per frame), then exit
 ./gradlew run -Ppitch=30      # start with the view tilted 30 deg off top-down
@@ -70,7 +70,7 @@ If the JOGL jars aren't in the default location, point the build at them:
 
 ```powershell
 ./run2d.ps1              # build + run (GUI)
-./run2d.ps1 -Gpu         # GPU sphere shader on from the start
+./run2d.ps1 -Cpu         # draw the bodies on the CPU instead of the GPU
 ./run2d.ps1 -Shot out\shots   # head-less showcase screenshots
 ```
 
@@ -80,7 +80,7 @@ The app remembers its display toggles, the planets and objects shown, the UI siz
 speed and the window's size and position in `~/.orrerium/settings.properties` (beside
 the sky view's observer location and the AI key). They are saved when you quit; if you quit
 during a lesson, the settings from before the lesson are saved. Delete the file to go back to
-the defaults. `-Pgpu` / `-Dsss.gpu` overrides the saved GPU choice.
+the defaults. `-Pcpu` / `-Dsss.cpu` overrides the saved GPU choice (View → GPU rendering, key G).
 
 The menus show each toggle's single-key shortcut (O, R, L, …). The menu items also have
 shortcuts of their own: **Ctrl+G** go to date, **Ctrl+T** jump to today, **Ctrl+E** next
@@ -797,7 +797,7 @@ src/SkyView.java                 Sky from Earth: the planetarium view
 src/LessonStudio.java            lessons: docked panel, 3-D stage, software 3-D renderer
 src/PythonKernel.java            the Python process behind lesson code cells (harness, checks, JSON)
 src/CodeCell.java                one fill-in-the-blank Python cell of a lesson step
-src/GLSphereRenderer.java        GPU sphere shader for textured planets
+src/GLSphereRenderer.java        GPU renderer for the 3-D view's bodies (high-range buffer, one pass a frame)
 src/SphereRaster.java            screen-aligned body rendering: visible window, mip-mapped maps, fast trig
 src/tools/ScreenGrab.java        screenshot helper
 src/tools/FetchMissions.java     downloads + compresses spacecraft tracks from JPL Horizons
