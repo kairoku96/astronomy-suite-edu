@@ -50,7 +50,9 @@ final class SphereRaster {
 
     /**
      * An equirectangular map (longitude wraps, latitude clamps) with its mip pyramid: level 0
-     * is the map, each further level halves both sides with a 2×2 box filter. Drawing picks the
+     * is the map, each further level halves both sides with a 2×2 box filter in linear light
+     * (texels are sRGB codes: averaging the codes would darken fine bright detail, such as city
+     * lights or a white crater, as it shrinks — and differ from the GPU's mips). Drawing picks the
      * level whose texels are about one screen pixel across, so a small disc samples a
      * pre-filtered map instead of skipping over texels (which shimmers as a planet spins).
      */
@@ -71,9 +73,11 @@ final class SphereRaster {
                     for (int x = 0; x < nw; x++) {
                         int x0 = 2 * x, x1 = (x0 + 1) % pw;
                         int a = src[y0 * pw + x0], b = src[y0 * pw + x1], c = src[y1 * pw + x0], d = src[y1 * pw + x1];
-                        int r = (((a >> 16) & 0xFF) + ((b >> 16) & 0xFF) + ((c >> 16) & 0xFF) + ((d >> 16) & 0xFF) + 2) >> 2;
-                        int g = (((a >> 8) & 0xFF) + ((b >> 8) & 0xFF) + ((c >> 8) & 0xFF) + ((d >> 8) & 0xFF) + 2) >> 2;
-                        int bl = ((a & 0xFF) + (b & 0xFF) + (c & 0xFF) + (d & 0xFF) + 2) >> 2;
+                        if (a == b && a == c && a == d) { dst[y * nw + x] = a | 0xFF000000; continue; }
+                        float[] L = LinearLight.DECODE;
+                        int r = LinearLight.toCode(0.25 * (L[(a >> 16) & 0xFF] + L[(b >> 16) & 0xFF] + L[(c >> 16) & 0xFF] + L[(d >> 16) & 0xFF]));
+                        int g = LinearLight.toCode(0.25 * (L[(a >> 8) & 0xFF] + L[(b >> 8) & 0xFF] + L[(c >> 8) & 0xFF] + L[(d >> 8) & 0xFF]));
+                        int bl = LinearLight.toCode(0.25 * (L[a & 0xFF] + L[b & 0xFF] + L[c & 0xFF] + L[d & 0xFF]));
                         dst[y * nw + x] = 0xFF000000 | (r << 16) | (g << 8) | bl;
                     }
                 }
@@ -121,6 +125,29 @@ final class SphereRaster {
         int rb = (((top * iy + bot * wy) >>> 8) & 0x00FF00FF);
         int g = (((topG * iy + botG * wy) >>> 8) & 0x0000FF00);
         return rb | g;
+    }
+
+    /**
+     * {@link #bilinear}, blended in linear light: writes the linear red, green and blue at (u, v)
+     * into {@code out}. For maps of sparse bright points (city lights), where blending the codes
+     * would lose most of a point's light between texels.
+     */
+    static void bilinearLinear(int[] t, int tw, int th, double u, double v, double[] out) {
+        double fx = u * tw - 0.5, fy = v * th - 0.5;
+        int x0 = (int) (fx + 1.0) - 1, y0 = (int) (fy + 1.0) - 1;
+        double wx = fx - x0, wy = fy - y0;
+        if (x0 < 0) x0 += tw;
+        int x1 = x0 + 1; if (x1 >= tw) x1 -= tw;
+        if (x0 >= tw) x0 -= tw;
+        int y1 = y0 + 1;
+        if (y0 < 0) y0 = 0; else if (y0 >= th) y0 = th - 1;
+        if (y1 >= th) y1 = th - 1; else if (y1 < 0) y1 = 0;
+        int a = t[y0 * tw + x0], b = t[y0 * tw + x1], c = t[y1 * tw + x0], d = t[y1 * tw + x1];
+        double wa = (1 - wx) * (1 - wy), wb = wx * (1 - wy), wc = (1 - wx) * wy, wd = wx * wy;
+        float[] L = LinearLight.DECODE;
+        out[0] = wa * L[(a >> 16) & 0xFF] + wb * L[(b >> 16) & 0xFF] + wc * L[(c >> 16) & 0xFF] + wd * L[(d >> 16) & 0xFF];
+        out[1] = wa * L[(a >> 8) & 0xFF] + wb * L[(b >> 8) & 0xFF] + wc * L[(c >> 8) & 0xFF] + wd * L[(d >> 8) & 0xFF];
+        out[2] = wa * L[a & 0xFF] + wb * L[b & 0xFF] + wc * L[c & 0xFF] + wd * L[d & 0xFF];
     }
 
     /** Red and blue of {@code a·ia + b·wb} (weights summing to 256), back in 8-bit lanes. */

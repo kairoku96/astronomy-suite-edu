@@ -121,30 +121,6 @@ class ShadowTest {
     }
 
     // ------------------------------------------------------------------------------------
-    // Perceptual response: the raw Sun-visible fraction is physically exact, but a partly
-    // eclipsed patch of ground is still brightly lit. perceptualEclipse keeps the wide penumbra
-    // bright and only darkens near totality, so the visible shadow hugs the umbra.
-    // ------------------------------------------------------------------------------------
-    @Test
-    void perceptualCurveKeepsPenumbraBrightAndUmbraDark() {
-        assertEquals(1.0, SolarSystemSimulation.perceptualEclipse(1.0), 1e-9, "full sun stays full");
-        assertEquals(0.0, SolarSystemSimulation.perceptualEclipse(0.0), 1e-9, "totality stays black");
-        // Half the Sun covered should still look nearly fully lit (not a grey blob).
-        assertTrue(SolarSystemSimulation.perceptualEclipse(0.5) > 0.95,
-                "50% partial should stay bright, got " + SolarSystemSimulation.perceptualEclipse(0.5));
-        // Deep partial (90% covered) should be clearly dark.
-        assertTrue(SolarSystemSimulation.perceptualEclipse(0.1) < 0.5,
-                "90% obscured should read dark, got " + SolarSystemSimulation.perceptualEclipse(0.1));
-        // Monotonic: less Sun visible never looks brighter.
-        double prev = -1;
-        for (double v = 0; v <= 1.0001; v += 0.05) {
-            double f = SolarSystemSimulation.perceptualEclipse(Math.min(1, v));
-            assertTrue(f >= prev - 1e-9, "perceptual curve must be monotonic");
-            prev = f;
-        }
-    }
-
-    // ------------------------------------------------------------------------------------
     // Extended-Sun physics: an annular eclipse. When the occluder's angular radius is smaller
     // than the Sun's, it can never cover the whole disc, so even dead on-axis a bright ring of
     // Sun survives — the factor bottoms out at 1 − (α_o/α_s)², not 0. (The old point-source

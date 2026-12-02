@@ -31,10 +31,13 @@ import java.util.Map;
  * pass, and reads back only the rectangles the bodies cover. The caller lays that under the
  * rest of the frame; see {@code SolarSystemSimulation.beginGpuFrame}.</p>
  *
- * <p>Drawing into a high-range buffer means shading can produce values above white (a sunlit
- * ocean glint, city lights, later a real-brightness Sun) and the display transform decides how
- * they look. That transform is a plain clip for now, which reproduces the CPU path; a filmic
- * curve belongs with lighting done in linear light, where its input means real radiance.</p>
+ * <p>Lighting is done in linear light (see {@link LinearLight}, which the CPU path shares):
+ * the maps are sRGB textures, so texels decode to reflectance before filtering, each surface
+ * has its own photometric function (lunar-Lambert for regolith, Lambert otherwise), a moon's
+ * night side is lit by its planet, and Earth's oceans mirror the Sun with Cox–Munk sunglint.
+ * Values above white are kept in the high-range buffer, and the display pass rolls them off
+ * with a highlight shoulder and encodes sRGB. Atmospheric glows are still a display-space
+ * effect and are blended in display values, as the CPU path blends them.</p>
  *
  * <p>Maps are mipmapped and sampled at one level of detail per body (chosen by the caller from
  * the disc's size), which keeps the longitude seam free of the mip-level jump per-pixel
@@ -63,7 +66,7 @@ final class GLSphereRenderer implements GLEventListener {
     private final Map<String, Boolean> optionalTried = new HashMap<>();
 
     // --- render targets: the high-range scene and its display-mapped copy (read back) -------
-    private int hdrFbo, hdrTex, ldrFbo, ldrTex, targetW, targetH;
+    private int hdrFbo, hdrTex, ldrFbo, ldrTex, dstTex, targetW, targetH;
     private boolean hdrFloat;        // false if the driver refused a float colour buffer (then 8-bit)
 
     // --- the frame being recorded -----------------------------------------------------------
@@ -81,8 +84,12 @@ final class GLSphereRenderer implements GLEventListener {
         double cx, cy, radX, radY;           // disc centre and radii
         String key; int[] rgb; int texW, texH; float lod;
         double[] pole, a, b, light;          // view-space body frame and unit Sun direction
-        double spin, cloudSpin, ambient;
-        boolean emissive, earth, oceanGlint;
+        double spin, cloudSpin;
+        double lunarL;                       // lunar-Lambert weight at this phase (0 = Lambert)
+        boolean emissive, earth, oceanGlint, sunLimb;
+        // Planetshine: light from the parent planet (unit view-space direction, linear
+        // irradiance per channel relative to the Sun's) and its lunar-Lambert weight; or null.
+        double[] shineDir, shineRGB; double shineL;
         int[] nightRGB; int nightW, nightH; float nightLod;
         int[] cloudRGB; int cloudW, cloudH; float cloudLod;
         double[] occ; int occN; double sunAlpha;
@@ -324,12 +331,12 @@ final class GLSphereRenderer implements GLEventListener {
     private void drawSphere(GL2 gl, Sphere s, int H) {
         Prog p = sphereProg;
         gl.glUseProgram(p.id);
-        bindTexture(gl, GL.GL_TEXTURE0, s.key, s.rgb, s.texW, s.texH, s.lod);
+        bindTexture(gl, GL.GL_TEXTURE0, s.key, s.rgb, s.texW, s.texH, s.lod, true);
         int nrm = s.emissive ? 0 : optionalTexture(gl, GL.GL_TEXTURE3, s.key + "_normal", s.key + "_normal.jpg", s);
         int spc = s.emissive ? 0 : optionalTexture(gl, GL.GL_TEXTURE4, s.key + "_specular", s.key + "_specular.jpg", s);
         int hasNight = 0, hasClouds = 0;
-        if (s.earth && s.nightRGB != null) { bindTexture(gl, GL.GL_TEXTURE1, "earth_night", s.nightRGB, s.nightW, s.nightH, s.nightLod); hasNight = 1; }
-        if (s.earth && s.cloudRGB != null) { bindTexture(gl, GL.GL_TEXTURE2, "earth_clouds", s.cloudRGB, s.cloudW, s.cloudH, s.cloudLod); hasClouds = 1; }
+        if (s.earth && s.nightRGB != null) { bindTexture(gl, GL.GL_TEXTURE1, "earth_night", s.nightRGB, s.nightW, s.nightH, s.nightLod, true); hasNight = 1; }
+        if (s.earth && s.cloudRGB != null) { bindTexture(gl, GL.GL_TEXTURE2, "earth_clouds", s.cloudRGB, s.cloudW, s.cloudH, s.cloudLod, true); hasClouds = 1; }
         gl.glActiveTexture(GL.GL_TEXTURE0);
 
         gl.glUniform3f(p.u("uPole"), (float) s.pole[0], (float) s.pole[1], (float) s.pole[2]);
@@ -338,8 +345,16 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glUniform3f(p.u("uL"), (float) s.light[0], (float) s.light[1], (float) s.light[2]);
         gl.glUniform1f(p.u("uSpin"), (float) s.spin);
         gl.glUniform1f(p.u("uCloudSpin"), (float) s.cloudSpin);
-        gl.glUniform1f(p.u("uAmbient"), (float) s.ambient);
+        gl.glUniform1f(p.u("uLunarL"), (float) s.lunarL);
         gl.glUniform1i(p.u("uEmissive"), s.emissive ? 1 : 0);
+        gl.glUniform1i(p.u("uSunLimb"), s.sunLimb ? 1 : 0);
+        boolean shine = s.shineDir != null && s.shineRGB != null;
+        gl.glUniform1i(p.u("uHasShine"), shine ? 1 : 0);
+        if (shine) {
+            gl.glUniform3f(p.u("uShineDir"), (float) s.shineDir[0], (float) s.shineDir[1], (float) s.shineDir[2]);
+            gl.glUniform3f(p.u("uShineRGB"), (float) s.shineRGB[0], (float) s.shineRGB[1], (float) s.shineRGB[2]);
+            gl.glUniform1f(p.u("uShineL"), (float) s.shineL);
+        }
         gl.glUniform1i(p.u("uEarth"), s.earth ? 1 : 0);
         gl.glUniform1i(p.u("uHasNight"), hasNight);
         gl.glUniform1i(p.u("uHasClouds"), hasClouds);
@@ -369,10 +384,23 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glUniform2f(p.u("uOff"), (float) (-cx * ix), (float) (-(H - cy) * iy));
     }
 
+    /**
+     * The glow is a display-space effect for now (its strengths were tuned on display values,
+     * and the CPU path blends it there): so what is under it is copied out, and the shader
+     * blends over that in display values and writes the result back in linear light.
+     */
     private void drawHalo(GL2 gl, HaloItem hi, int H) {
         Prog p = haloProg;
         SolarSystemSimulation.Halo h = hi.halo();
+        Rectangle r = new Rectangle(hi.x0(), hi.y0(), hi.w(), hi.h()).intersection(new Rectangle(0, 0, frameW, H));
+        if (r.isEmpty()) return;
+        gl.glActiveTexture(GL.GL_TEXTURE0);
+        gl.glBindTexture(GL.GL_TEXTURE_2D, dstTex);
+        gl.glCopyTexSubImage2D(GL.GL_TEXTURE_2D, 0, r.x, H - r.y - r.height, r.x, H - r.y - r.height, r.width, r.height);
+        gl.glDisable(GL.GL_BLEND);
         gl.glUseProgram(p.id);
+        gl.glUniform1i(p.u("uDst"), 0);
+        gl.glUniform2f(p.u("uInvSize"), 1f / targetW, 1f / targetH);
         discMapping(gl, p, hi.cx(), hi.cy(), hi.radX(), hi.radY(), H);
         gl.glUniform3f(p.u("uTint"), h.tr, h.tg, h.tb);
         gl.glUniform1f(p.u("uStrength"), (float) h.strength);
@@ -381,6 +409,7 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glUniform1f(p.u("uExt"), (float) h.ext);
         gl.glUniform2f(p.u("uLs"), (float) h.lsx, (float) h.lsy);
         quad(gl, hi.x0(), hi.y0(), hi.x0() + hi.w(), hi.y0() + hi.h(), frameW, H);
+        gl.glEnable(GL.GL_BLEND);
     }
 
     /** The high-range scene buffer and the 8-bit display buffer, at least {@code w × h}. */
@@ -389,12 +418,12 @@ final class GLSphereRenderer implements GLEventListener {
         int nw = Math.max(w, targetW), nh = Math.max(h, targetH);
         if (hdrFbo != 0) {
             gl.glDeleteFramebuffers(2, new int[]{hdrFbo, ldrFbo}, 0);
-            gl.glDeleteTextures(2, new int[]{hdrTex, ldrTex}, 0);
+            gl.glDeleteTextures(3, new int[]{hdrTex, ldrTex, dstTex}, 0);
         }
-        int[] f = new int[2], t = new int[2];
+        int[] f = new int[2], t = new int[3];
         gl.glGenFramebuffers(2, f, 0);
-        gl.glGenTextures(2, t, 0);
-        hdrFbo = f[0]; ldrFbo = f[1]; hdrTex = t[0]; ldrTex = t[1];
+        gl.glGenTextures(3, t, 0);
+        hdrFbo = f[0]; ldrFbo = f[1]; hdrTex = t[0]; ldrTex = t[1]; dstTex = t[2];
         // RGBA16F where the driver has it (any GL 3 class GPU); 8-bit otherwise, which still works
         // but clips at white before the display transform.
         hdrFloat = attach(gl, hdrFbo, hdrTex, GL_RGBA16F, GL.GL_FLOAT, nw, nh);
@@ -402,10 +431,16 @@ final class GLSphereRenderer implements GLEventListener {
             throw new IllegalStateException("framebuffer incomplete");
         if (!attach(gl, ldrFbo, ldrTex, GL.GL_RGBA8, GL.GL_UNSIGNED_BYTE, nw, nh))
             throw new IllegalStateException("framebuffer incomplete");
+        gl.glBindTexture(GL.GL_TEXTURE_2D, dstTex);        // copy of the scene under a glow
+        gl.glTexImage2D(GL.GL_TEXTURE_2D, 0, hdrFloat ? GL_RGBA16F : GL.GL_RGBA8, nw, nh, 0, GL.GL_RGBA,
+                hdrFloat ? GL.GL_FLOAT : GL.GL_UNSIGNED_BYTE, null);
+        gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST);
+        gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST);
         targetW = nw; targetH = nh;
     }
 
     private static final int GL_RGBA16F = 0x881A;
+    private static final int GL_SRGB8_ALPHA8 = 0x8C43;
 
     private static boolean attach(GL2 gl, int fbo, int tex, int internal, int type, int w, int h) {
         gl.glBindTexture(GL.GL_TEXTURE_2D, tex);
@@ -425,9 +460,9 @@ final class GLSphereRenderer implements GLEventListener {
      * A map is cached per key and size, so the full-resolution copy of a close-up replaces the
      * working copy when it arrives.
      */
-    private void bindTexture(GL2 gl, int texUnit, String cacheKey, int[] argb, int w, int h, float lod) {
+    private void bindTexture(GL2 gl, int texUnit, String cacheKey, int[] argb, int w, int h, float lod, boolean srgb) {
         gl.glActiveTexture(texUnit);
-        String k = cacheKey + "@" + w + "x" + h;
+        String k = cacheKey + "@" + w + "x" + h + (srgb ? "s" : "");
         Integer id = texIds.get(k);
         if (id == null) {
             int[] ids = new int[1];
@@ -436,7 +471,9 @@ final class GLSphereRenderer implements GLEventListener {
             gl.glBindTexture(GL.GL_TEXTURE_2D, id);
             ByteBuffer buf = argbToRGBA(argb, w, h);
             gl.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1);
-            gl.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, buf);
+            // Photographic maps are sRGB-encoded: an sRGB texture makes the GPU decode texels to
+            // linear before filtering, so mip levels and bilinear blends average light, not codes.
+            gl.glTexImage2D(GL.GL_TEXTURE_2D, 0, srgb ? GL_SRGB8_ALPHA8 : GL.GL_RGBA, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, buf);
             boolean mips = false;
             try { gl.glGenerateMipmap(GL.GL_TEXTURE_2D); mips = true; } catch (Throwable ignored) { }
             gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, mips ? GL.GL_LINEAR_MIPMAP_LINEAR : GL.GL_LINEAR);
@@ -485,7 +522,7 @@ final class GLSphereRenderer implements GLEventListener {
             if (img == null) return 0;
             int w = img.getWidth(), h = img.getHeight();
             int[] px = img.getRGB(0, 0, w, h, null, 0, w);
-            bindTexture(gl, texUnit, cacheKey, px, w, h, -1);
+            bindTexture(gl, texUnit, cacheKey, px, w, h, -1, false);
             optionalIds.put(cacheKey, texIds.get(cacheKey + "@" + w + "x" + h));
             optionalW.put(cacheKey, w);
             fixedLod(gl, w, s);
@@ -571,10 +608,12 @@ final class GLSphereRenderer implements GLEventListener {
     private static final String SPHERE_FRAG =
         "#version 120\n" +
         "const float PI = 3.14159265358979;\n" +
+        "const float OCEAN_SLOPE2 = " + LinearLight.OCEAN_SLOPE2 + ";\n" +
         "uniform sampler2D uDiffuse, uNight, uClouds, uNormal, uSpec;\n" +
         "uniform vec3 uPole, uA, uB, uL;\n" +
-        "uniform float uSpin, uCloudSpin, uAmbient;\n" +
-        "uniform int uEmissive, uEarth, uHasNight, uHasClouds, uOceanGlint, uHasNormal, uHasSpec, uOccN;\n" +
+        "uniform float uSpin, uCloudSpin, uLunarL, uShineL;\n" +
+        "uniform int uEmissive, uSunLimb, uEarth, uHasNight, uHasClouds, uOceanGlint, uHasNormal, uHasSpec, uOccN, uHasShine;\n" +
+        "uniform vec3 uShineDir, uShineRGB;\n" +
         "uniform vec4 uOcc[8];\n" +
         "uniform float uSunAlpha;\n" +   // Sun's angular radius (rad) as seen from the receiver
         "uniform vec2 uScale, uOff;\n" +  // frame pixel -> unit disc
@@ -610,6 +649,15 @@ final class GLSphereRenderer implements GLEventListener {
         "  }\n" +
         "  return f;\n" +
         "}\n" +
+        // Mirror of LinearLight.photometric: lunar-Lambert, Lambert when L = 0.
+        "float photometric(float mu0, float mu, float L){\n" +
+        "  if (mu0 <= 0.0) return 0.0;\n" +
+        "  return 2.0*L*mu0/(mu0 + max(mu, 0.0)) + (1.0 - L)*mu0;\n" +
+        "}\n" +
+        "vec3 toSrgb(vec3 x){\n" +
+        "  vec3 hi = 1.055*pow(max(x, vec3(1e-10)), vec3(1.0/2.4)) - 0.055;\n" +
+        "  return mix(12.92*x, hi, step(vec3(0.0031308), x));\n" +
+        "}\n" +
         "float smoothstep2(float e0, float e1, float x){\n" +
         "  float t = clamp((x-e0)/(e1-e0), 0.0, 1.0); return t*t*(3.0-2.0*t);\n" +
         "}\n" +
@@ -626,8 +674,11 @@ final class GLSphereRenderer implements GLEventListener {
         "  float lon = atan(dot(N, uB), dot(N, uA));\n" +
         "  float u = fract(0.5 + (lon - uSpin) / (2.0*PI));\n" +   // prime meridian at frame lon uSpin
         "  float v = 0.5 - lat/PI;\n" +
-        "  vec3 base = texture2D(uDiffuse, vec2(u, v)).rgb;\n" +
-        "  if (uEmissive == 1){ gl_FragColor = vec4(base*cov, cov); return; }\n" +
+        "  vec3 base = texture2D(uDiffuse, vec2(u, v)).rgb;\n" +    // linear: the map is an sRGB texture
+        "  if (uEmissive == 1){\n" +
+        "    if (uSunLimb == 1) base *= (2.0 + 3.0*nz) / 5.0;\n" +   // LinearLight.sunLimb
+        "    gl_FragColor = vec4(base*cov, cov); return;\n" +
+        "  }\n" +
         // Optional normal map for real surface relief (dormant unless a *_normal map exists).
         "  vec3 Nsh = N;\n" +
         "  if (uHasNormal == 1){\n" +
@@ -636,17 +687,17 @@ final class GLSphereRenderer implements GLEventListener {
         "    vec3 nm = texture2D(uNormal, vec2(u, v)).rgb * 2.0 - 1.0;\n" +
         "    Nsh = normalize(east*nm.x + north*nm.y + N*nm.z);\n" +
         "  }\n" +
+        "  float mu = Nsh.z;\n" +                     // the viewer looks down -z
         "  float d = max(0.0, dot(Nsh, uL));\n" +
-        "  float shade = uAmbient + (1.0 - uAmbient)*d;\n" +
-        // Mirror of the CPU cast-shadow logic: the ray-traced shadow darkens the whole surface
-        // (direct sun and ambient alike), so it reads as one complete disc across the terminator;
-        // city lights are added afterwards so they shine through the shadowed ground.
-        "  float ecl = 1.0;\n" +
-        // Perceptual darkening: keep the wide penumbra bright, concentrate the visible shadow
-        // into the umbra (mirror of SolarSystemSimulation.perceptualEclipse).
-        "  if (uOccN > 0) { float o = 1.0 - eclipse(N); float o2=o*o; ecl = 1.0 - o2*o2*o2; shade *= ecl; }\n" +
+        "  float sun = photometric(d, mu, uLunarL);\n" +
+        // The cast shadow takes the share of the Sun's disc the occluder hides (exact geometry);
+        // it dims direct sunlight only, so planetshine and city lights carry on inside it.
+        "  float ecl = uOccN > 0 ? eclipse(N) : 1.0;\n" +
+        "  sun *= ecl;\n" +
+        "  vec3 light = vec3(sun);\n" +
+        "  if (uHasShine == 1) light += uShineRGB * photometric(max(0.0, dot(Nsh, uShineDir)), mu, uShineL);\n" +
         "  if (uEarth == 0){\n" +
-        "    vec3 col = base*shade;\n" +
+        "    vec3 col = base*light;\n" +
         "    if (uHasSpec == 1 && d > 0.0){\n" +
         "      vec3 H = normalize(uL + vec3(0.0,0.0,1.0));\n" +
         "      float sp = pow(max(0.0, dot(Nsh, H)), 40.0) * texture2D(uSpec, vec2(u, v)).r;\n" +
@@ -654,24 +705,28 @@ final class GLSphereRenderer implements GLEventListener {
         "    }\n" +
         "    gl_FragColor = vec4(col*cov, cov); return;\n" +
         "  }\n" +
-        // --- Earth: clouds over surface, then shade, then ocean glint + night lights ---
+        // --- Earth: clouds over surface, then light, then ocean glint + night lights ---
+        "  vec3 enc = toSrgb(base);\n" +              // the map's own codes, for the water test
         "  vec3 s = base;\n" +
         "  float cloud = 0.0;\n" +
         "  if (uHasClouds == 1){\n" +
         "    float cu = fract(0.5 + (lon - uCloudSpin) / (2.0*PI));\n" +   // same mapping as the surface
         "    vec3 cp = texture2D(uClouds, vec2(cu, v)).rgb;\n" +
-        "    cloud = (cp.r + cp.g + cp.b) / 3.0;\n" +
-        "    cloud = clamp((cloud - 0.12) / 0.88, 0.0, 1.0);\n" +
-        "    s += (1.0 - s)*cloud;\n" +
+        // The cloud map is a photo of white cloud over black: its linear value is the cover.
+        "    cloud = clamp(((cp.r + cp.g + cp.b) / 3.0 - 0.0134) / 0.9866, 0.0, 1.0);\n" +
+        "    s = mix(s, vec3(1.0), cloud);\n" +
         "  }\n" +
-        "  vec3 col = s*shade;\n" +
-        "  if (uOceanGlint == 1 && d > 0.0 && cloud < 0.45 && s.b > s.r + 0.03137 && s.b > s.g + 0.01568){\n" +
+        "  vec3 col = s*light;\n" +
+        // Sunglint (mirror of LinearLight.oceanGlint): Cox–Munk wave slopes, Fresnel of water.
+        "  if (uOceanGlint == 1 && sun > 0.0 && enc.b > enc.r + 0.03137 && enc.b > enc.g + 0.01568){\n" +
         "    vec3 H = normalize(uL + vec3(0.0,0.0,1.0));\n" +
-        "    float ndoth = dot(N, H);\n" +
-        "    if (ndoth > 0.5){\n" +
-        "      float x = ndoth*ndoth; x*=x; x*=x; x*=x; x*=x; x*=x;\n" +   // ndoth^64
-        "      float sp = x * 0.9 * (1.0 - cloud);\n" +
-        "      col += vec3(sp, sp, sp*0.85);\n" +
+        "    float ndoth = dot(N, H), ldoth = dot(uL, H);\n" +
+        "    if (ndoth > 0.0 && ldoth > 0.0){\n" +
+        "      float c2 = ndoth*ndoth, t = (1.0 - c2) / (c2*OCEAN_SLOPE2);\n" +
+        "      float m = 1.0 - ldoth, m2 = m*m;\n" +
+        "      float rho = 0.02 + 0.98*m2*m2*m;\n" +
+        "      float g = rho*exp(-t)/OCEAN_SLOPE2 / (4.0*max(N.z, 0.05)*c2*c2);\n" +
+        "      col += vec3(g * (1.0 - cloud) * ecl);\n" +
         "    }\n" +
         "  }\n" +
         "  if (uHasNight == 1){\n" +
@@ -679,19 +734,42 @@ final class GLSphereRenderer implements GLEventListener {
         "    if (nightW > 0.001){\n" +
         "      nightW *= (1.0 - cloud*0.7);\n" +
         "      vec3 np = texture2D(uNight, vec2(u, v)).rgb;\n" +
-        "      col += np * (1.7 * nightW);\n" +
+        "      col += np * (3.2 * nightW);\n" +
         "    }\n" +
         "  }\n" +
-        // Values above white are kept: the display pass decides how they look.
+        // Values above white are kept: the display pass rolls them off.
         "  gl_FragColor = vec4(col*cov, cov);\n" +
         "}\n";
 
-    /** Mirror of {@code SolarSystemSimulation.Halo.rows}: the thin scattering shell at the limb. */
+    /** The display curve (LinearLight.tone, then sRGB encoding) and its inverse, in GLSL. */
+    private static final String DISPLAY_FUNCS =
+        "const float KNEE = " + LinearLight.KNEE + ";\n" +
+        "vec3 toDisplay(vec3 x){\n" +
+        "  float w = 1.0 - KNEE;\n" +
+        "  x = max(x, vec3(0.0));\n" +
+        "  x = mix(x, KNEE + w*(1.0 - exp(-(x - KNEE)/w)), step(vec3(KNEE), x));\n" +
+        "  vec3 hi = 1.055*pow(max(x, vec3(1e-10)), vec3(1.0/2.4)) - 0.055;\n" +
+        "  return mix(12.92*x, hi, step(vec3(0.0031308), x));\n" +
+        "}\n" +
+        "vec3 fromDisplay(vec3 y){\n" +
+        "  float w = 1.0 - KNEE;\n" +
+        "  y = clamp(y, 0.0, 1.0);\n" +
+        "  vec3 x = mix(y/12.92, pow((y + 0.055)/1.055, vec3(2.4)), step(vec3(0.04045), y));\n" +
+        "  return mix(x, KNEE - w*log(max(1.0 - (x - KNEE)/w, 1e-6)), step(vec3(KNEE), x));\n" +
+        "}\n";
+
+    /**
+     * Mirror of {@code SolarSystemSimulation.Halo.rows}: the thin scattering shell at the limb,
+     * blended "over" what is under it (uDst, premultiplied linear) in display values, exactly as
+     * the CPU path blends it, and written back in linear light (blending off).
+     */
     private static final String HALO_FRAG =
         "#version 120\n" +
-        "uniform vec2 uScale, uOff, uLs;\n" +
+        "uniform sampler2D uDst;\n" +
+        "uniform vec2 uScale, uOff, uLs, uInvSize;\n" +
         "uniform vec3 uTint;\n" +         // 0..255
         "uniform float uStrength, uH, uInnerW, uExt;\n" +
+        DISPLAY_FUNCS +
         "void main(){\n" +
         "  vec2 P = gl_FragCoord.xy * uScale + uOff;\n" +
         "  float r = length(P);\n" +
@@ -710,19 +788,26 @@ final class GLSphereRenderer implements GLEventListener {
         "  float hot = min(1.0, density)*0.25;\n" +   // whiter at the very edge
         "  vec3 c = floor(uTint + (255.0 - uTint)*hot) / 255.0;\n" +
         "  a = floor(a*255.0) / 255.0;\n" +
-        "  gl_FragColor = vec4(c*a, a);\n" +
+        "  vec4 D = texture2D(uDst, gl_FragCoord.xy * uInvSize);\n" +
+        "  vec3 d = D.a > 0.0 ? toDisplay(D.rgb / D.a) : vec3(0.0);\n" +
+        "  float ra = a + D.a*(1.0 - a);\n" +
+        "  vec3 disp = (c*a + d*D.a*(1.0 - a)) / ra;\n" +
+        "  gl_FragColor = vec4(fromDisplay(disp)*ra, ra);\n" +
         "}\n";
 
     /**
-     * Display transform: high-range scene → 8-bit display values (premultiplied). A clip to
-     * white for now, which is exactly what the CPU path does; see the class comment.
+     * Display transform: the linear, high-range scene → 8-bit sRGB display values
+     * (premultiplied). Mirror of {@link LinearLight#encode}: each colour is un-premultiplied,
+     * passed through the highlight shoulder ({@link LinearLight#tone}) and sRGB-encoded.
      */
     private static final String DISPLAY_FRAG =
         "#version 120\n" +
         "uniform sampler2D uHdr;\n" +
         "uniform vec2 uInvSize;\n" +
+        DISPLAY_FUNCS +
         "void main(){\n" +
         "  vec4 c = texture2D(uHdr, gl_FragCoord.xy * uInvSize);\n" +
-        "  gl_FragColor = vec4(clamp(c.rgb, 0.0, c.a), c.a);\n" +
+        "  if (c.a <= 0.0){ gl_FragColor = vec4(0.0); return; }\n" +
+        "  gl_FragColor = vec4(toDisplay(c.rgb / c.a)*c.a, c.a);\n" +
         "}\n";
 }

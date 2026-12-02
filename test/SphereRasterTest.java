@@ -57,7 +57,9 @@ class SphereRasterTest {
         assertEquals(32, tex.w[1]);
         assertEquals(16, tex.h[1]);
         int grey = tex.lv[1][5] & 0xFF;
-        assertEquals(128, grey, 1);                               // a 2×2 block of the checkerboard is mid-grey
+        // A 2×2 block of the checkerboard averages in linear light: half the light of white,
+        // which is sRGB code 188 (not 128, which is about a fifth of the light).
+        assertEquals(188, grey, 1);
         // A disc whose centre shows w/(2πR) texels per pixel: radius 64/(2π) px → 1 texel/px → level 0.
         assertEquals(0, tex.levelFor(64 / (2 * Math.PI)));
         assertEquals(1, tex.levelFor(64 / (2 * Math.PI) / 2));    // 2 texels/px at level 0 → level 1
