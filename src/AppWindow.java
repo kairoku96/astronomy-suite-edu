@@ -201,6 +201,25 @@ final class AppWindow {
         return img;
     }
 
+    /**
+     * The hand pointer over every button, toggle, check box and drop-down in the app, including
+     * those built later (lesson pages, dialogs), so what can be clicked looks it. Menu items
+     * keep the arrow, as menus everywhere do.
+     */
+    private static void handCursorOnControls() {
+        Toolkit.getDefaultToolkit().addAWTEventListener(ev -> {
+            if (ev.getID() == java.awt.event.ContainerEvent.COMPONENT_ADDED)
+                handCursor(((java.awt.event.ContainerEvent) ev).getChild());
+        }, AWTEvent.CONTAINER_EVENT_MASK);
+    }
+
+    private static void handCursor(Component c) {
+        if ((c instanceof AbstractButton && !(c instanceof JMenuItem)) || c instanceof JComboBox) {
+            if (!c.isCursorSet()) c.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        }
+        if (c instanceof Container k && !(c instanceof JComboBox)) for (Component ch : k.getComponents()) handCursor(ch);
+    }
+
     /** Build and show the main window. */
     static void open() {
         // Modern flat dark look-and-feel for all Swing chrome (menus, dialogs,
@@ -217,10 +236,20 @@ final class AppWindow {
             FlatDarkLaf.setup();
             // Accent tuned to match the in-canvas HUD/info panels.
             UIManager.put("Component.accentColor", new Color(100, 150, 255));
+            // Buttons answer the pointer plainly: lit and outlined in the accent under it, pressed
+            // in when held, and a selected toggle (the running speed preset) in the accent.
+            UIManager.put("Button.hoverBackground", new Color(0x5B6066));
+            UIManager.put("Button.pressedBackground", new Color(0x34373A));
+            UIManager.put("Button.hoverBorderColor", new Color(100, 150, 255));
+            UIManager.put("ToggleButton.hoverBackground", new Color(0x5B6066));
+            UIManager.put("ToggleButton.pressedBackground", new Color(0x34373A));
+            UIManager.put("ToggleButton.selectedBackground", new Color(52, 92, 168));
+            UIManager.put("ToggleButton.selectedForeground", Color.WHITE);
         } catch (Throwable ignored) {
             // FlatLaf not on the classpath (or failed) -> keep default L&F
         }
 
+        handCursorOnControls();
         AppSettings settings = AppSettings.load();
         JFrame frame = new JFrame(APP_NAME);
         frame.setIconImages(appIcons());
@@ -418,11 +447,14 @@ final class AppWindow {
                 frame,
                 """
                         Controls:
-                        - Mouse wheel: Zoom in/out
+                        - Mouse wheel / + -: Fly the camera in/out
+                          (nearer a body, it slows as the surface comes up)
+                        - Drag: Orbit the view (flick to let it coast)
+                        - [ ]: Tilt   , .: Turn   \\: Back to top-down
                         - Ctrl + wheel: Change time speed
                         - Click planet: Follow/unfollow
                         - Click moon (while following planet): Follow/unfollow moon
-                        - Z: Toggle auto-zoom
+                        - Z: Toggle auto-zoom (scrolling takes over from it)
                         - X: Cycle zoom mode (Planet/Orbit/Manual)
                         - O: Toggle planet orbits
                         - R: Toggle Saturn rings
@@ -809,35 +841,37 @@ final class AppWindow {
         timeGbc.fill = GridBagConstraints.HORIZONTAL;
         timeControlsPanel.add(panel.timeScaleSlider, timeGbc);
 
-        JPanel presetGrid = new JPanel(new GridLayout(2, 3, 4, 4));
+        // Speed presets: the one the clock is running at stays highlighted, so a click visibly
+        // takes, and the highlight follows the speed however it was set (slider, keys, lessons).
+        JPanel presetGrid = new JPanel(new GridLayout(3, 3, 4, 4));
         presetGrid.setOpaque(false);
-        JButton oneSecondBtn = new JButton("1 s/s");
-        oneSecondBtn.addActionListener(_ -> panel.setTimeScaleAndSync(SolarSystemSimulation.TIME_SCALE_MIN));
-        JButton oneMinuteBtn = new JButton("1 min/s");
-        oneMinuteBtn.addActionListener(_ -> panel.setTimeScaleAndSync(60.0));
-        JButton oneHourBtn = new JButton("1 hr/s");
-        oneHourBtn.addActionListener(_ -> panel.setTimeScaleAndSync(3600.0));
-        JButton dayBtn = new JButton("1 day/s");
-        dayBtn.addActionListener(_ -> panel.setTimeScaleAndSync(SolarSystemSimulation.DAY));
-        JButton weekBtn = new JButton("1 week/s");
-        weekBtn.addActionListener(_ -> panel.setTimeScaleAndSync(7 * SolarSystemSimulation.DAY));
-        JButton monthBtn = new JButton("1 month/s");
-        monthBtn.addActionListener(_ -> panel.setTimeScaleAndSync(30 * SolarSystemSimulation.DAY));
-        JButton threeMonthBtn = new JButton("3 months/s");
-        threeMonthBtn.addActionListener(_ -> panel.setTimeScaleAndSync(90 * SolarSystemSimulation.DAY));
-        JButton yearBtn = new JButton("1 year/s");
-        yearBtn.addActionListener(_ -> panel.setTimeScaleAndSync(SolarSystemSimulation.YEAR));
-        JButton decadeBtn = new JButton("10 years/s");
-        decadeBtn.addActionListener(_ -> panel.setTimeScaleAndSync(10 * SolarSystemSimulation.YEAR));
-        presetGrid.add(oneSecondBtn);
-        presetGrid.add(oneMinuteBtn);
-        presetGrid.add(oneHourBtn);
-        presetGrid.add(dayBtn);
-        presetGrid.add(weekBtn);
-        presetGrid.add(monthBtn);
-        presetGrid.add(threeMonthBtn);
-        presetGrid.add(yearBtn);
-        presetGrid.add(decadeBtn);
+        String[] presetNames = {"1 s/s", "1 min/s", "1 hr/s", "1 day/s", "1 week/s", "1 month/s",
+                "3 months/s", "1 year/s", "10 years/s"};
+        double[] presetScales = {SolarSystemSimulation.TIME_SCALE_MIN, 60.0, 3600.0, SolarSystemSimulation.DAY,
+                7 * SolarSystemSimulation.DAY, 30 * SolarSystemSimulation.DAY, 90 * SolarSystemSimulation.DAY,
+                SolarSystemSimulation.YEAR, 10 * SolarSystemSimulation.YEAR};
+        ButtonGroup presetGroup = new ButtonGroup();
+        JToggleButton[] presets = new JToggleButton[presetNames.length];
+        for (int i = 0; i < presets.length; i++) {
+            double scale = presetScales[i];
+            JToggleButton b = new JToggleButton(presetNames[i]);
+            b.setFocusable(false);                       // keys stay with the view
+            b.addActionListener(_ -> panel.setTimeScaleAndSync(scale));
+            presetGroup.add(b);
+            presetGrid.add(b);
+            presets[i] = b;
+        }
+        Runnable syncPresets = () -> {
+            for (int i = 0; i < presets.length; i++) {
+                if (Math.abs(panel.timeScale - presetScales[i]) <= 1e-9 * presetScales[i]) {
+                    if (!presets[i].isSelected()) presets[i].setSelected(true);
+                    return;
+                }
+            }
+            presetGroup.clearSelection();
+        };
+        syncPresets.run();
+        new javax.swing.Timer(150, _ -> syncPresets.run()).start();
         timeGbc = new GridBagConstraints();
         timeGbc.gridx = 0; timeGbc.gridy = 1;
         timeGbc.gridwidth = 2;

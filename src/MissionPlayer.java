@@ -56,6 +56,9 @@ final class MissionPlayer {
     private double viewRadiusM = 4e8;
     private final Map<Missions.Craft, Prepared> prepared = new HashMap<>();
     private final List<Object[]> hits = new ArrayList<>();    // {Rectangle, Runnable}
+    /** Where the pointer is over the view (or -1), and whether the button is held on a control. */
+    private int ptrX = -1, ptrY = -1;
+    private boolean ptrDown;
     private int timelineScroll = 0;
 
     MissionPlayer(Host host) { this.host = host; }
@@ -586,6 +589,10 @@ final class MissionPlayer {
             boolean isCur = i == cur;
             Rectangle r = new Rectangle(x - 4, y - 12, w - 2 * pad + 8, lh);
             if (isCur) { g2.setColor(new Color(100, 150, 255, 55)); g2.fill(r); }
+            if (r.contains(ptrX, ptrY)) {                   // the row under the pointer: clicking jumps to it
+                g2.setColor(new Color(140, 180, 255, ptrDown ? 70 : 40));
+                g2.fill(r);
+            }
             g2.setColor(e.sim <= now ? new Color(170, 185, 210) : TEXT);
             String when = active.kind == Missions.Kind.LUNAR ? shortMet(e.sim - active.launch) : shortDate(e.sim);
             g2.drawString(when, x, y);
@@ -655,20 +662,48 @@ final class MissionPlayer {
     }
 
     private int addButton(Graphics2D g2, String label, int x, int y, int w, int h, Runnable action) {
-        RoundRectangle2D.Double r = new RoundRectangle2D.Double(x, y, w, h, 9, 9);
-        g2.setColor(new Color(60, 80, 130, 150));
+        // Lit while the pointer is over it, sunk while it is held down, as the window's own buttons are.
+        boolean over = new Rectangle(x, y, w, h).contains(ptrX, ptrY), down = over && ptrDown;
+        int sink = down ? 1 : 0;
+        RoundRectangle2D.Double r = new RoundRectangle2D.Double(x, y + sink, w, h, 9, 9);
+        g2.setColor(down ? new Color(45, 62, 105, 190) : over ? new Color(82, 110, 175, 185) : new Color(60, 80, 130, 150));
         g2.fill(r);
-        g2.setColor(new Color(120, 160, 240, 160));
+        g2.setColor(over ? new Color(160, 195, 255, 220) : new Color(120, 160, 240, 160));
         g2.setStroke(new BasicStroke(1f));
         g2.draw(r);
         Font f = g2.getFont();
         g2.setFont(f.deriveFont(Font.PLAIN, 11f));
         FontMetrics fm = g2.getFontMetrics();
-        g2.setColor(TEXT);
-        g2.drawString(label, x + (w - fm.stringWidth(label)) / 2, y + (h + fm.getAscent() - fm.getDescent()) / 2);
+        g2.setColor(over ? Color.WHITE : TEXT);
+        g2.drawString(label, x + (w - fm.stringWidth(label)) / 2, y + sink + (h + fm.getAscent() - fm.getDescent()) / 2);
         g2.setFont(f);
         hits.add(new Object[]{new Rectangle(x, y, w, h), action});
         return w;
+    }
+
+    /** True if (mx, my) is on one of the panel's controls (a button or a timeline row). */
+    boolean hitAt(int mx, int my) {
+        for (Object[] h : hits) if (((Rectangle) h[0]).contains(mx, my)) return true;
+        return false;
+    }
+
+    /**
+     * The pointer moved to (mx, my) (-1 when it left the view), with the button held on a control
+     * or not. Returns true when that changes how a control looks, so the view needs repainting.
+     */
+    boolean setPointer(int mx, int my, boolean down) {
+        Object before = hoverTarget(), wasDown = ptrDown;
+        ptrX = mx; ptrY = my; ptrDown = down;
+        Object now = hoverTarget();
+        return !java.util.Objects.equals(before, now) || (now != null && !wasDown.equals(ptrDown));
+    }
+
+    private Object hoverTarget() {
+        for (int i = hits.size() - 1; i >= 0; i--) {
+            Object[] h = hits.get(i);
+            if (((Rectangle) h[0]).contains(ptrX, ptrY)) return h[0];   // the control's box
+        }
+        return null;
     }
 
     /** Handle a click on the panel; true if consumed. */

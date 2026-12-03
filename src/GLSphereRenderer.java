@@ -104,6 +104,9 @@ final class GLSphereRenderer implements GLEventListener {
     static final class Sphere {
         int x0, y0, w, h;                    // the rectangle to shade
         double cx, cy, radX, radY;           // disc centre and radii
+        // Perspective (SolarSystemSimulation.Lens): tan of the outline's angular radius (0 for an
+        // orthographic globe) and the eye's distance in body radii.
+        double tanA, k;
         String key; int[] rgb; int texW, texH; float lod;
         double[] pole, a, b, light;          // view-space body frame and unit Sun direction
         double spin, cloudSpin;
@@ -487,6 +490,8 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glActiveTexture(GL.GL_TEXTURE0);
         discMapping(gl, p, s.cx, s.cy, s.radX, s.radY, H);
         gl.glUniform1f(p.u("uRad"), (float) (0.5 * (s.radX + s.radY)));
+        gl.glUniform1f(p.u("uTanA"), (float) s.tanA);
+        gl.glUniform1f(p.u("uK"), (float) (s.tanA > 0 ? s.k : 0));
         gl.glUniform1f(p.u("uPre"), pre());
         if (s.sunLimb) {
             gl.glUniform1f(p.u("uSunL"), (float) SolarDisc.RADIANCE);
@@ -772,6 +777,7 @@ final class GLSphereRenderer implements GLEventListener {
         "uniform float uSunAlpha;\n" +
         "uniform vec2 uScale, uOff;\n" +
         "uniform float uRad;\n" +
+        "uniform float uTanA, uK;\n" +
         // The part of the exposure below 1, applied here (see pre()).
         "uniform float uPre;\n" +
         "uniform float uSunL;\n" +
@@ -871,12 +877,23 @@ final class GLSphereRenderer implements GLEventListener {
         "void main(){\n" +
         "  vec2 P = gl_FragCoord.xy * uScale + uOff;\n" +
         "  float r = length(P);\n" +
+          // The pixel's ray: its impact parameter b (radii), the surface point N it meets (at the
+          // horizon if it misses), the direction V back to the eye and the cosine of the view angle
+          // there. Orthographic: b = r and V = +z. Perspective (uTanA > 0): see Lens.ray.
+        "  float b = r; vec3 V = vec3(0.0, 0.0, 1.0); vec3 N; float muV;\n" +
+        "  if (uTanA > 0.0){\n" +
+        "    vec2 T = P*uTanA; float s2 = dot(T, T); float inv = inversesqrt(1.0 + s2);\n" +
+        "    V = vec3(-T*inv, inv);\n" +
+        "    b = uK*sqrt(s2)*inv;\n" +
+        "    if (b < 1.0){ muV = sqrt(max(0.0, 1.0 - b*b)); float t = uK*inv - muV; N = vec3(t*T*inv, uK - t*inv); }\n" +
+        "    else { float sn = sqrt(max(s2*(1.0 + s2), 1e-30)); N = vec3(T/sn, s2/sn); muV = 0.0; }\n" +
+        "  }\n" +
           // How much of the pixel the surface fills and how the air over it dims it (FT), the pixel's
           // opacity (A), and the light the sky adds along the view ray.
         "  vec3 FT; float A; vec3 sky = vec3(0.0);\n" +
         "  if (uHasAtmo == 1){\n" +
-        "    if (r > 1.0 + uAtmoTop) discard;\n" +
-        "    float c = atmoColumn(r);\n" +
+        "    if (b > 1.0 + uAtmoTop) discard;\n" +
+        "    float c = atmoColumn(b);\n" +
         "    vec4 g = atmo(c, uAtmoDim.z);\n" +
         "    FT = g.rgb; A = g.a;\n" +
         "    float cphi = r > 1e-6 ? dot(P, uLs) / r : 1.0;\n" +
@@ -886,9 +903,11 @@ final class GLSphereRenderer implements GLEventListener {
         "    if (cov <= 0.0) discard;\n" +
         "    FT = vec3(cov); A = cov;\n" +
         "  }\n" +
-        "  if (r > 1.0) P /= r;\n" +
-        "  float nz = sqrt(max(0.0, 1.0 - dot(P, P)));\n" +
-        "  vec3 N = vec3(P.x, P.y, nz);\n" +
+        "  if (uTanA <= 0.0){\n" +
+        "    if (r > 1.0) P /= r;\n" +
+        "    float nz = sqrt(max(0.0, 1.0 - dot(P, P)));\n" +
+        "    N = vec3(P.x, P.y, nz); muV = nz;\n" +
+        "  }\n" +
         "  float lat = asin(clamp(dot(N, uPole), -1.0, 1.0));\n" +
         "  float lon = atan(dot(N, uB), dot(N, uA));\n" +
         "  float u = fract(0.5 + (lon - uSpin) / (2.0*PI));\n" +
@@ -909,7 +928,7 @@ final class GLSphereRenderer implements GLEventListener {
         "  if (uEmissive == 1 && uSunLimb == 1){\n" +
           // The photosphere (SolarDisc): true radiance, limb darkening per channel, granulation.
         "    float cl = cos(lat), lo = lon - uSpin;\n" +
-        "    col = sunLimb(nz) * (uSunL * sunGranulation(vec3(cl*cos(lo), cl*sin(lo), sin(lat)), nz, uRad));\n" +
+        "    col = sunLimb(muV) * (uSunL * sunGranulation(vec3(cl*cos(lo), cl*sin(lo), sin(lat)), muV, uRad));\n" +
         "  } else if (uEmissive == 1){\n" +
         "    col = base;\n" +
         "  } else {\n" +
@@ -920,7 +939,7 @@ final class GLSphereRenderer implements GLEventListener {
         "      vec3 nm = TEX(uNormal, vec2(u, v)).rgb * 2.0 - 1.0;\n" +
         "      Nsh = normalize(east*nm.x + north*nm.y + N*nm.z);\n" +
         "    }\n" +
-        "    float mu = Nsh.z;\n" +
+        "    float mu = dot(Nsh, V);\n" +
         "    float d = max(0.0, dot(Nsh, uL));\n" +
         "    float sun = photometric(d, mu, uLunarL);\n" +
         "    float phot = sun;\n" +
@@ -941,7 +960,7 @@ final class GLSphereRenderer implements GLEventListener {
         "    if (uEarth == 0){\n" +
         "      col = base*light;\n" +
         "      if (uHasSpec == 1 && d > 0.0){\n" +
-        "        vec3 H = normalize(uL + vec3(0.0,0.0,1.0));\n" +
+        "        vec3 H = normalize(uL + V);\n" +
         "        float sp = pow(max(0.0, dot(Nsh, H)), 40.0) * TEX(uSpec, vec2(u, v)).r;\n" +
         "        col += vec3(sp) * tsun;\n" +
         "      }\n" +
@@ -963,13 +982,13 @@ final class GLSphereRenderer implements GLEventListener {
         "      float water = uHasWater == 1 ? TEX(uWater, vec2(u, v)).r\n" +
         "                  : (enc.b > enc.r + 0.03137 && enc.b > enc.g + 0.01568 ? 1.0 : 0.0);\n" +
         "      if (uOceanGlint == 1 && sun > 0.0 && water > 0.0){\n" +
-        "        vec3 H = normalize(uL + vec3(0.0,0.0,1.0));\n" +
+        "        vec3 H = normalize(uL + V);\n" +
         "        float ndoth = dot(N, H), ldoth = dot(uL, H);\n" +
         "        if (ndoth > 0.0 && ldoth > 0.0){\n" +
         "          float c2 = ndoth*ndoth, t = (1.0 - c2) / (c2*OCEAN_SLOPE2);\n" +
         "          float m = 1.0 - ldoth, m2 = m*m;\n" +
         "          float rho = 0.02 + 0.98*m2*m2*m;\n" +
-        "          float g = rho*exp(-t)/OCEAN_SLOPE2 / (4.0*max(N.z, 0.05)*c2*c2);\n" +
+        "          float g = rho*exp(-t)/OCEAN_SLOPE2 / (4.0*max(muV, 0.05)*c2*c2);\n" +
         "          col += g * water * (1.0 - cloud) * ecl * tsun;\n" +
         "        }\n" +
         "      }\n" +

@@ -83,6 +83,16 @@ the sky view's observer location and the AI key). They are saved when you quit; 
 during a lesson, the settings from before the lesson are saved. Delete the file to go back to
 the defaults. `-Pcpu` / `-Dsss.cpu` overrides the saved GPU choice (View → GPU rendering, key G).
 
+The 3-D view's camera is a real one with a fixed lens: **scrolling flies it** toward the
+target (or away), so nearby bodies grow faster than distant ones, moons swing past, the stars
+keep their size, and a globe seen up close shows less than half of itself, its horizon closing
+in. Near a followed body each notch closes the same share of the remaining height, so the
+approach slows as the surface comes up; it stops 0.4 radii above the ground. **Drag** to orbit
+the view (a flick coasts briefly), **`[` `]`** tilt it, **`,` `.`** turn it, **`\`** returns to
+top-down, and **`+` `-`** fly in and out like the wheel. Each body is drawn in true perspective
+from its own direction, so one near the edge of a wide view shows the face and phase it has
+from there.
+
 The menus show each toggle's single-key shortcut (O, R, L, …). The menu items also have
 shortcuts of their own: **Ctrl+G** go to date, **Ctrl+T** jump to today, **Ctrl+E** next
 events, **Ctrl+L** lessons, **Ctrl+Q** exit and **F1** the list of controls. **Alt** plus the
@@ -487,7 +497,8 @@ view smoothly flies into the *Earth Explorer* — a Google-Earth-style globe you
 can keep zooming into, all the way to **street level**.
 
 - **Far out** it's a globe hanging in the solar system: the full-resolution local
-  Earth map, orthographically ray-cast and lit by the Sun with a **date-accurate
+  Earth map, ray-cast through the same perspective camera as the solar view (zooming lowers
+  the eye toward the ground, so the horizon closes in) and lit by the Sun with a **date-accurate
   day/night terminator**, city lights on the night side, and drifting clouds. The
   terminator comes from the apparent Sun of the ephemeris (precession, nutation, sidereal
   time), so the equation of time and the true declination are in it.
