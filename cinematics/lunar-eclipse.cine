@@ -1,6 +1,8 @@
 # The total lunar eclipse of 7 September 2025, seen from near Earth.
 # The Moon enters Earth's shadow at 16:27 UTC, is wholly inside from 17:31 to 18:53
-# and leaves at 19:57. Auto exposure follows it down into the red umbra and back out.
+# and leaves at 19:57. Auto exposure follows it down into the red umbra and back out, and
+# the sky is exposed with it: the brightest stars round the Moon come out in totality, as in a
+# photograph of an eclipse, and fade again as the sunlight returns.
 #
 #   java ... -Dsss.cine=cinematics/lunar-eclipse.cine SolarSystemSimulation
 
@@ -9,6 +11,7 @@ fps 30
 supersample 2
 start 2025-09-07T16:00Z
 adapt 0.6
+sky camera
 
 at 0    target Moon span 3.2 R yaw sun+4 pitch 84 exposure auto
 at 7    date +1h45m

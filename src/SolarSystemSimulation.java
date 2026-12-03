@@ -1276,6 +1276,16 @@ public class SolarSystemSimulation extends JPanel
      */
     double exposure = 1.0;
     /**
+     * The interactive view's adaptation to the Sun (see {@link #sunAdaptation}): 1 unless the
+     * Sun's disc fills the middle of the view. A cinematic sets its own exposure and leaves it 1.
+     */
+    double sunAdapt = 1;
+    /** The exposure this frame is drawn with: {@link #exposure} times {@link #sunAdapt}. */
+    double viewExposure() { return exposure * sunAdapt; }
+    /** The Sun on screen this frame (screen pixels), for its glare in the sky layer. */
+    private boolean sunGlare;
+    private double sunGX, sunGY, sunGR;
+    /**
      * Light refracted into Earth's shadow for the next sphere drawn (see {@link UmbraLight}), or
      * null, and that sphere's radius in Earth radii; set just before drawing Earth's Moon.
      */
@@ -1353,7 +1363,7 @@ public class SolarSystemSimulation extends JPanel
         if (!gpuOverlayClean) Arrays.fill(ov, 0);
         gpuOverlayClean = false;
         Graphics2D c = layerGraphics(gpuCanvas, screen, sx, sy), o = layerGraphics(gpuOverlay, screen, sx, sy);
-        r.setExposure(exposure);
+        r.setExposure(viewExposure());
         r.setMetering(metering);
         r.begin(dw, dh);
         gpuFrame = new GpuFrame(screen, at, c, o,
@@ -1721,7 +1731,7 @@ public class SolarSystemSimulation extends JPanel
             missionPlayer.userTookCamera();
             double factor = e.getPreciseWheelRotation() < 0 ? 1.1 : 1/1.1;
             currentZoom *= factor;
-            currentZoom = Math.max(0.02, Math.min(currentZoom, missionPlayer.controlsCamera() ? 2e8 : 50000));
+            currentZoom = Math.max(0.02, Math.min(currentZoom, missionPlayer.controlsCamera() ? 2e8 : maxManualZoom()));
             targetZoom = currentZoom;
         }
     }
@@ -1942,8 +1952,8 @@ public class SolarSystemSimulation extends JPanel
         drawBackground(g2, w, h, skyFocalPx(), cat);
     }
 
-    /** The stars and (when shown) the constellation figures, drawn into the cached sky background. */
-    private void drawStars(Graphics2D g2, int w, int h, double f, StarCatalog cat) {
+    /** The constellation figures (when shown), drawn into the cached sky background. */
+    private void drawConstellations(Graphics2D g2, int w, int h, double f, StarCatalog cat) {
         double cx = w / 2.0, cy = h / 2.0;
         Object oldAA = g2.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -1962,6 +1972,14 @@ public class SolarSystemSimulation extends JPanel
                 g2.draw(path);
             }
         }
+        if (oldAA != null) g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, oldAA);
+    }
+
+    /** The bright stars as sprites: the sky without {@link SkyLight}'s maps. */
+    private void drawStars(Graphics2D g2, int w, int h, double f, StarCatalog cat) {
+        double cx = w / 2.0, cy = h / 2.0;
+        Object oldAA = g2.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         for (int i = 0; i < cat.n; i++) {
             if (cat.vmag[i] > SKY_LIMIT_MAG + 0.5) continue;
             double[] s = skyToScreen(starWX[i], starWY[i], starWZ[i], f, cx, cy);
@@ -1975,6 +1993,63 @@ public class SolarSystemSimulation extends JPanel
             else g2.fill(new Ellipse2D.Double(s[0] - r, s[1] - r, 2 * r, 2 * r));
         }
         if (oldAA != null) g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, oldAA);
+    }
+
+    /**
+     * See the sky with the camera's exposure (cinematic {@code sky camera}): a photograph exposed
+     * for sunlit bodies shows no stars. Off, the sky is drawn as a dark-adapted eye sees it.
+     */
+    boolean skyCamera = false;
+
+    /** Radius of the Sun meter's spot, in the window's shorter sides. */
+    static final double SUN_METER_SPOT = 0.15;
+    /** Mean disc radiance the meter brings the Sun to when it fills the spot. */
+    static final double SUN_METER_TARGET = 0.6;
+
+    /**
+     * Exposure factor for a Sun of radius {@code r} at (cx, cy) in a w × h view: a spot meter
+     * at the middle of the view, as the eye fixing on the Sun or a camera metering on it.
+     * The spot (radius {@link #SUN_METER_SPOT} of the shorter side) averages the logarithm of
+     * the light: c of it is the Sun's disc (46 000), the rest the usual scene (exposure 1), so
+     * the factor is (target / 46 000)^c. The meter gives the Sun priority, as one does for a
+     * bright subject: c counts the Sun's share of the spot double, so a disc over half the
+     * spot sets the exposure. A small Sun leaves the exposure alone; once its disc fills the
+     * middle of the view, the disc shows its surface, the planets and stars go dark, as they
+     * do in any photograph of the Sun.
+     */
+    static double sunAdaptation(double cx, double cy, double r, int w, int h) {
+        double rho = SUN_METER_SPOT * Math.max(1, Math.min(w, h));
+        double c = circleOverlap(r, rho, Math.hypot(cx - w / 2.0, cy - h / 2.0)) / (Math.PI * rho * rho);
+        c = (c - 0.02) / 0.48;                              // a Sun of a few pixels isn't metered
+        return c <= 0 ? 1 : Math.pow(SUN_METER_TARGET / SolarDisc.RADIANCE, Math.min(1, c));
+    }
+
+    /** In a lesson, a Sun at least this many pixels in radius is what the viewer looks at. */
+    static final double LESSON_SUN_METER_R = 8;
+
+    /** Area shared by two discs of radii a and b whose centres are d apart. */
+    static double circleOverlap(double a, double b, double d) {
+        if (d >= a + b) return 0;
+        if (d <= Math.abs(a - b)) { double m = Math.min(a, b); return Math.PI * m * m; }
+        double ca = Math.max(-1, Math.min(1, (d * d + a * a - b * b) / (2 * d * a)));
+        double cb = Math.max(-1, Math.min(1, (d * d + b * b - a * a) / (2 * d * b)));
+        double k = (-d + a + b) * (d + a - b) * (d - a + b) * (d + a + b);
+        return a * a * Math.acos(ca) + b * b * Math.acos(cb) - 0.5 * Math.sqrt(Math.max(0, k));
+    }
+
+    /** The camera as {@link SkyLight} wants it: equatorial (ICRS) directions to camera axes. */
+    private SkyLight.View skyView(double f, double cx, double cy) {
+        double[] rot = new double[9];
+        for (int k = 0; k < 3; k++) {
+            double[] e = Astro.eqToEcl(k == 0 ? 1 : 0, k == 1 ? 1 : 0, k == 2 ? 1 : 0);
+            double[] wv = eclToWorld(e[0], e[1], e[2]);
+            double xv = -(wv[0] * viewCosY - wv[1] * viewSinY);    // as skyToScreen
+            double yr = wv[0] * viewSinY + wv[1] * viewCosY;
+            rot[k] = xv;
+            rot[3 + k] = yr * viewCosP - wv[2] * viewSinP;
+            rot[6 + k] = yr * viewSinP + wv[2] * viewCosP;
+        }
+        return new SkyLight.View(rot, f, cx, cy);
     }
 
     /** Screen position of a direction at infinity (world axes), or null if it's behind the camera. */
@@ -1994,6 +2069,8 @@ public class SolarSystemSimulation extends JPanel
      * motion, or a toggle changes); it is redrawn then and copied as is every other frame.
      */
     private BufferedImage skyBackground;
+    /** The sky's linear light while it is drawn (kept between redraws). */
+    private float[] skyLinear;
     private String skyBackgroundKey = "";
 
     /** Paint the sky from the cache above (drawn with the very operations a frame would do). */
@@ -2004,31 +2081,97 @@ public class SolarSystemSimulation extends JPanel
         boolean device = at.getShearX() == 0 && at.getShearY() == 0 && at.getScaleX() > 0 && at.getScaleY() > 0;
         double sx = device ? at.getScaleX() : 1, sy = device ? at.getScaleY() : 1;
         int dw = (int) Math.ceil(w * sx), dh = (int) Math.ceil(h * sy);
+        SkyLight sky = cat != null ? SkyLight.get() : null;
         String key = dw + "x" + dh + ":" + (float) sx + ":" + (float) sy + (cat == null ? ":plain"
-                : ":" + (float) viewYawRad + ":" + (float) viewPitchRad + ":" + (float) f + ":" + starEpochYears + ":" + showConstellations);
+                : ":" + (float) viewYawRad + ":" + (float) viewPitchRad + ":" + (float) f + ":" + starEpochYears + ":" + showConstellations
+                  + (skyCamera ? ":camera" + (float) viewExposure() : ":eye" + (float) eyeAdapt()));
         if (skyBackground == null || !key.equals(skyBackgroundKey)) {
             if (skyBackground == null || skyBackground.getWidth() != dw || skyBackground.getHeight() != dh)
                 skyBackground = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
+            if (sky != null) {
+                // The sky in linear light (SkyLight): seen by the dark-adapted eye, or (in a
+                // cinematic that asks for it) by the camera at the bodies' own exposure.
+                if (skyLinear == null || skyLinear.length != dw * dh * 3) skyLinear = new float[dw * dh * 3];
+                else java.util.Arrays.fill(skyLinear, 0f);
+                float[] lin = skyLinear;
+                double scale = SkyLight.S10 * (skyCamera ? viewExposure() : Math.pow(2, SkyLight.EYE_EV) * eyeAdapt());
+                sky.render(lin, dw, dh, skyView(f * sx, dw / 2.0, dh / 2.0), scale, !skyCamera, Math.sqrt(sx * sy),
+                        cat, simTimeSec / (365.25 * DAY));
+                SkyLight.encode(lin, ((java.awt.image.DataBufferInt) skyBackground.getRaster().getDataBuffer()).getData(), dw, dh);
+            }
             Graphics2D bg = skyBackground.createGraphics();
             bg.setRenderingHints(g2.getRenderingHints());
             bg.setComposite(AlphaComposite.SrcOver);
             if (sx != 1 || sy != 1) bg.scale(sx, sy);
-            bg.setPaint(new GradientPaint(0, 0, new Color(6, 8, 16), 0, h, new Color(3, 4, 10)));
-            bg.fillRect(0, 0, w, h);
-            if (cat != null) {
-                drawMilkyWayBackdrop(bg, w, h, f, cat);
-                drawStars(bg, w, h, f, cat);
+            if (sky == null) {
+                bg.setPaint(new GradientPaint(0, 0, new Color(6, 8, 16), 0, h, new Color(3, 4, 10)));
+                bg.fillRect(0, 0, w, h);
+                if (cat != null) {
+                    drawMilkyWayBackdrop(bg, w, h, f, cat);
+                    drawStars(bg, w, h, f, cat);
+                }
             }
+            if (cat != null) drawConstellations(bg, w, h, f, cat);
             bg.dispose();
             skyBackgroundKey = key;
         }
-        if (device && (sx != 1 || sy != 1)) {
-            g2.setTransform(new AffineTransform());
-            g2.drawImage(skyBackground, (int) Math.round(at.getTranslateX()), (int) Math.round(at.getTranslateY()), null);
-            g2.setTransform(at);
-        } else {
-            g2.drawImage(skyBackground, 0, 0, null);
+        Rectangle glare = sunGlare ? withSunGlare(dw, dh, sx, sy) : null;
+        boolean dev = device && (sx != 1 || sy != 1);
+        int ox = dev ? (int) Math.round(at.getTranslateX()) : 0, oy = dev ? (int) Math.round(at.getTranslateY()) : 0;
+        if (dev) g2.setTransform(new AffineTransform());
+        g2.drawImage(skyBackground, ox, oy, null);
+        if (glare != null)
+            g2.drawImage(skyFrame.getSubimage(glare.x, glare.y, glare.width, glare.height), ox + glare.x, oy + glare.y, null);
+        if (dev) g2.setTransform(at);
+    }
+
+    /** The Sun adaptation as the sky's cached image uses it: rounded to an eighth of a stop. */
+    private double eyeAdapt() {
+        return Math.pow(2, Math.round(Math.log(sunAdapt) / Math.log(2) * 8) / 8.0);
+    }
+
+    private BufferedImage skyFrame;
+    private float[] glareLinear;
+
+    /**
+     * The cached sky with the Sun's glare added in linear light: the halo of the same point
+     * spread function the stars have ({@link SkyLight#splat}), carrying the light of the whole
+     * disc at the frame's exposure. A disc under two pixels across is drawn here as a point,
+     * core and halo; a larger one gets the halo round its edge and is drawn by the sphere
+     * renderer on top. Only the box the glare reaches is drawn (into {@link #skyFrame}); the
+     * caller lays it over the cached sky. Returns that box, or null.
+     */
+    private Rectangle withSunGlare(int dw, int dh, double sx, double sy) {
+        double cx = sunGX * sx, cy = sunGY * sy, r = sunGR * Math.sqrt(sx * sy);
+        double e = viewExposure() * SolarDisc.RADIANCE * Math.PI * r * r;   // the disc's pixel-summed light
+        boolean point = sunGR <= 2;
+        double reach0 = SkyLight.haloReach(e, point ? 0 : r);
+        final double reach = point ? Math.min(reach0, 256 + 4) : reach0;
+        int x0 = Math.max(0, (int) Math.floor(cx - reach)), x1 = Math.min(dw, (int) Math.ceil(cx + reach) + 1);
+        int y0 = Math.max(0, (int) Math.floor(cy - reach)), y1 = Math.min(dh, (int) Math.ceil(cy + reach) + 1);
+        if (x0 >= x1 || y0 >= y1 || e < 1e-4) return null;
+        if (skyFrame == null || skyFrame.getWidth() != dw || skyFrame.getHeight() != dh) {
+            skyFrame = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
+            glareLinear = new float[dw * dh * 3];
         }
+        float[] gl = glareLinear;
+        if (point) SkyLight.splat(gl, dw, dh, cx, cy, e, e, e);
+        else java.util.stream.IntStream.range(y0, y1).parallel().forEach(y -> SkyLight.discHalo(gl, dw, y, y + 1, cx, cy, r, reach, e, e, e));
+        int[] src = ((DataBufferInt) skyBackground.getRaster().getDataBuffer()).getData();
+        int[] dst = ((DataBufferInt) skyFrame.getRaster().getDataBuffer()).getData();
+        float[] D = LinearLight.DECODE;
+        java.util.stream.IntStream.range(y0, y1).parallel().forEach(y -> {
+            for (int x = x0; x < x1; x++) {
+                int i = y * dw + x, o = i * 3;
+                float gr = gl[o], gg = gl[o + 1], gb = gl[o + 2];
+                int p = src[i];
+                if (gr == 0 && gg == 0 && gb == 0) { dst[i] = p; continue; }
+                gl[o] = gl[o + 1] = gl[o + 2] = 0;
+                dst[i] = LinearLight.encode(D[(p >> 16) & 0xFF] + gr) << 16
+                        | LinearLight.encode(D[(p >> 8) & 0xFF] + gg) << 8 | LinearLight.encode(D[p & 0xFF] + gb);
+            }
+        });
+        return new Rectangle(x0, y0, x1 - x0, y1 - y0);
     }
 
     /**
@@ -2068,33 +2211,6 @@ public class SolarSystemSimulation extends JPanel
 
     private static int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-    /**
-     * Makes the Sun read as a glowing body rather than a disc pasted on a glow. Two layers go on
-     * top of the drawn disc: (1) limb darkening — the real photosphere's edge is seen through
-     * cooler, higher gas, so it is dimmer and redder (about 40% of the centre brightness in visible
-     * light); (2) a bloom that starts inside the limb and fades out past it, the way a camera or
-     * eye spreads a very bright source, so the disc edge dissolves into the surrounding corona.
-     */
-    private void drawSunLimbAndBloom(Graphics2D g2, double cx, double cy, double r) {
-        Paint old = g2.getPaint();
-        // Limb darkening: transparent over the middle of the disc, warm shadow toward the edge.
-        g2.setPaint(new RadialGradientPaint(new Point2D.Double(cx, cy), (float) r,
-                new float[]{0f, 0.55f, 0.8f, 0.93f, 1f},
-                new Color[]{new Color(120, 40, 0, 0), new Color(120, 40, 0, 0), new Color(130, 45, 0, 45),
-                            new Color(140, 50, 5, 95), new Color(150, 60, 10, 130)}));
-        g2.fill(new Ellipse2D.Double(cx - r, cy - r, 2 * r, 2 * r));
-        // Bloom across the limb.
-        double br = Math.max(r * 1.9, r + 22);
-        float in = (float) (0.86 * r / br), edge = (float) (r / br);
-        float out1 = edge + (1 - edge) * 0.18f, out2 = edge + (1 - edge) * 0.5f;
-        g2.setPaint(new RadialGradientPaint(new Point2D.Double(cx, cy), (float) br,
-                new float[]{0f, in, edge, out1, out2, 1f},
-                new Color[]{new Color(255, 236, 190, 0), new Color(255, 236, 190, 0), new Color(255, 226, 170, 150),
-                            new Color(255, 205, 130, 85), new Color(255, 170, 80, 25), new Color(255, 150, 60, 0)}));
-        g2.fill(new Ellipse2D.Double(cx - br, cy - br, 2 * br, 2 * br));
-        g2.setPaint(old);
-    }
-
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
@@ -2118,39 +2234,32 @@ public class SolarSystemSimulation extends JPanel
             return;
         }
 
-        // The bodies go to the GPU, if it is on: the sky into its canvas, the rest of the scene
-        // into an overlay laid over the bodies at the end (see beginGpuFrame).
-        g2 = beginGpuFrame(g2);
-
-        // Deep-space background + starfield
-        drawStarfield(g2, getWidth(), getHeight());
-
-        // Draw Sun at origin in world coordinates, offset by barycenter
-        double sunWorldX = sunBarycenterX;  // Apply barycenter offset for Sun motion
-        double sunWorldY = sunBarycenterY;  // Apply barycenter offset for Sun motion
+        // The Sun on screen (at the origin, offset by the barycentre), and the exposure the
+        // view takes from it: both are needed before anything is drawn.
+        double sunWorldX = sunBarycenterX;
+        double sunWorldY = sunBarycenterY;
         double sunR = SUN_RADIUS_M * perspScaleAt(sunWorldX, sunWorldY, 0);
         boolean sunVisible = inFront(sunWorldX, sunWorldY, 0);   // behind the camera when zoomed onto a day-side
         double sunCX = projX(sunWorldX, sunWorldY, 0);
         double sunCY = projY(sunWorldX, sunWorldY, 0);
         double sunXpix = sunCX - sunR;
         double sunYpix = sunCY - sunR;
+        // In a lesson the Sun, when it is shown resolved, is the subject: the meter reads it
+        // wherever it is on the stage, so its disc shows its surface rather than a glare.
+        sunAdapt = cinematicFrame || !sunVisible || !shadingEnabled ? 1
+                : lessonActive() && sunR >= LESSON_SUN_METER_R ? SUN_METER_TARGET / SolarDisc.RADIANCE
+                : sunAdaptation(sunCX, sunCY, sunR, getWidth(), getHeight());
+        sunGlare = sunVisible && shadingEnabled;
+        sunGX = sunCX; sunGY = sunCY; sunGR = sunR;
 
-        // Broad outer halo behind the Sun: a smooth, roughly 1/r-like falloff (many stops, so no
-        // visible ring) that reaches well past the disc.
-        double glowR = Math.max(sunR * 5.0, sunR + 60);
-        if (sunVisible) {
-            float f1 = (float) (sunR / glowR);
-            RadialGradientPaint sunGlow = new RadialGradientPaint(
-                    new Point2D.Double(sunCX, sunCY), (float) glowR,
-                    new float[]{0f, f1, f1 + (1 - f1) * 0.12f, f1 + (1 - f1) * 0.35f, f1 + (1 - f1) * 0.65f, 1f},
-                    new Color[]{new Color(255, 214, 140, 200), new Color(255, 200, 120, 170),
-                                new Color(255, 170, 80, 95), new Color(255, 150, 60, 38),
-                                new Color(255, 140, 50, 12), new Color(255, 140, 40, 0)});
-            Paint oldGlow = g2.getPaint();
-            g2.setPaint(sunGlow);
-            g2.fill(new Ellipse2D.Double(sunCX - glowR, sunCY - glowR, 2 * glowR, 2 * glowR));
-            g2.setPaint(oldGlow);
-        }
+        // The bodies go to the GPU, if it is on: the sky into its canvas, the rest of the scene
+        // into an overlay laid over the bodies at the end (see beginGpuFrame).
+        g2 = beginGpuFrame(g2);
+
+        // Deep-space background + starfield, with the Sun's glare (or, when its disc is under
+        // two pixels across, the Sun itself as a point).
+        drawStarfield(g2, getWidth(), getHeight());
+        sunGlare = false;
 
         // From here on the scene paints into the GPU frame's overlay.
         g2 = toGpuOverlay(g2);
@@ -2160,7 +2269,7 @@ public class SolarSystemSimulation extends JPanel
         Paint oldPaint = g2.getPaint();
         boolean sunTextured = sunVisible && sunR > 2 && drawTexturedSphere(g2, "sun", sunCX, sunCY, sunR,
                 obliquityPole(0.0), spinAngle(SUN_ROTATION_H), true, 0, 0, 1);   // emissive: light direction unused
-        if (sunVisible && !sunTextured) {
+        if (sunVisible && !sunTextured && !(shadingEnabled && sunR <= 2)) {   // (a point Sun is in the sky layer)
             g2.setPaint(new RadialGradientPaint(
                     new Point2D.Double(sunCX - sunR * 0.25, sunCY - sunR * 0.25), (float) Math.max(1.0, sunR),
                     new float[]{0f, 0.6f, 1f},
@@ -2168,7 +2277,6 @@ public class SolarSystemSimulation extends JPanel
             g2.fill(new Ellipse2D.Double(sunXpix, sunYpix, 2*sunR, 2*sunR));
             g2.setPaint(oldPaint);
         }
-        if (sunVisible && sunR > 1.5) drawSunLimbAndBloom(g2, sunCX, sunCY, sunR);
 
         // Draw asteroid belt and Kuiper belt as rings
         drawAsteroidBeltRing(g2, cx, cy);
@@ -4067,10 +4175,35 @@ public class SolarSystemSimulation extends JPanel
         // back to the normal framing — a smooth zoom-out rather than a jump.
         double minHalf = Math.min(getWidth(), getHeight()) * 0.5;
         double matched = geZoom * minHalf / (RADIUS_M[EARTH_INDEX] * METERS_TO_PIXELS);
-        currentZoom = Math.max(0.02, Math.min(matched, 50000));
+        currentZoom = Math.max(0.02, Math.min(matched, maxManualZoom()));
         autoZoomEnabled = true;         // resume the ordinary followed-Earth framing
         if (cameraFocusIndex == EARTH_INDEX) updateAutoZoomTarget();
         repaint();
+    }
+
+    /** Zoom limit of the free solar view (nothing followed). */
+    static final double FREE_MAX_ZOOM = 50000;
+    /**
+     * How close the view may come to a followed body: until its radius spans this many times
+     * the window's shorter side. The 8K Moon and Earth maps hold about 1300 texels per radius,
+     * so at the limit a texel covers two or three screen pixels on a typical window.
+     */
+    static final double FOLLOW_MAX_RADII = 4.0;
+
+    /**
+     * Highest zoom the wheel may reach: a followed body may grow
+     * until its radius is {@link #FOLLOW_MAX_RADII} window sides; otherwise the free view's
+     * limit. Earth's wheel zoom hands over to the Earth explorer long before this (at a radius
+     * of 0.26 window sides), so the explorer's own zoom is unaffected.
+     */
+    double maxManualZoom() {
+        double r = 0;
+        if (followingMoon && cameraFocusIndex >= 0 && cameraFocusMoon >= 0
+                && cameraFocusMoon < MOON_RADIUS_M[cameraFocusIndex].length) r = MOON_RADIUS_M[cameraFocusIndex][cameraFocusMoon];
+        else if (followingPlanet && cameraFocusIndex >= 0) r = RADIUS_M[cameraFocusIndex];
+        if (r <= 0) return FREE_MAX_ZOOM;
+        double side = Math.max(1, Math.min(getWidth(), getHeight()));
+        return Math.max(FREE_MAX_ZOOM, FOLLOW_MAX_RADII * side / (r * METERS_TO_PIXELS));
     }
 
     /** Load the full-resolution Earth maps once (uncapped, so higher-res drop-ins add detail). */
@@ -4835,13 +4968,15 @@ public class SolarSystemSimulation extends JPanel
     private int followRadiusKey = Integer.MIN_VALUE;
     private double followRadiusM;
 
+    /** The eye never comes nearer a followed body's centre than this many of its radii. */
+    static final double MIN_EYE_RADII = 4;
     private double computeFollowSystemRadiusMeters() {
         int i = cameraFocusIndex;
         if (i < 0) return 0.0;
         if (followingMoon && cameraFocusMoon >= 0 && cameraFocusMoon < MOON_A_M[i].length) {
             int m = cameraFocusMoon;
             double e = moonEcc(i, m);
-            return MOON_A_M[i][m] * (1.0 + e) * 1.3;
+            return Math.max(MOON_A_M[i][m] * (1.0 + e) * 1.3, MOON_RADIUS_M[i][m] * MIN_EYE_RADII);
         }
         if (followingPlanet) {
             double maxApo = 0.0;
@@ -4849,7 +4984,8 @@ public class SolarSystemSimulation extends JPanel
                 double e = moonEcc(i, m);
                 maxApo = Math.max(maxApo, MOON_A_M[i][m] * (1.0 + e));
             }
-            return maxApo * 1.3;
+            // A planet without moons still keeps the eye well outside itself at any zoom.
+            return Math.max(maxApo * 1.3, RADIUS_M[i] * MIN_EYE_RADII);
         }
         return 0.0;
     }
@@ -4964,25 +5100,6 @@ public class SolarSystemSimulation extends JPanel
         return loadTextureFile(key, key + "_diffuse.jpg");
     }
 
-    /**
-     * The city-lights map is a picture of the lights over a dim blue Earth (ocean near (0, 0, 28),
-     * land near (28, 23, 63)); only the lights glow at night, so that backdrop is taken out: each
-     * texel keeps the light above a floor of code 34 in its dimmer warm channel, with blue held to
-     * no more than green (city light is warm).
-     */
-    static void keepOnlyCityLights(int[] px) {
-        float[] D = LinearLight.DECODE;
-        double floor = D[34];
-        for (int i = 0; i < px.length; i++) {
-            int p = px[i];
-            double r = D[(p >> 16) & 0xFF], g = D[(p >> 8) & 0xFF], b = D[p & 0xFF];
-            double m = Math.min(r, g);
-            double w = m > floor ? (m - floor) / m : 0;
-            px[i] = (p & 0xFF000000) | (LinearLight.toCode(r * w) << 16) | (LinearLight.toCode(g * w) << 8)
-                    | LinearLight.toCode(Math.min(b, g) * w);
-        }
-    }
-
     /** Flat surface colour for moons that have no texture map (a neutral rock grey). */
     private static final int MOON_FLAT_RGB = 0xFFB5B0A8;
 
@@ -5031,7 +5148,6 @@ public class SolarSystemSimulation extends JPanel
             }
             int w = img.getWidth(), h = img.getHeight();
             int[] px = img.getRGB(0, 0, w, h, null, 0, w);
-            if (cacheKey.equals("earth_night")) keepOnlyCityLights(px);
             texPixels.put(cacheKey, px);
             texSize.put(cacheKey, new int[]{w, h});
             return true;
@@ -5401,10 +5517,14 @@ public class SolarSystemSimulation extends JPanel
             if (doShadows && occN > 0 && umbra != null) { sh.umbra = umbra; sh.umbraScale = umbraScale; }
             sh.earthLike = earthLike; sh.oceanGlint = oceanGlint; sh.hlx = hlx; sh.hly = hly; sh.hlz = hlz;
             if (clouds != null) { sh.cloudTex = clouds.px(); sh.cTw = clouds.w(); sh.cTh = clouds.h(); }
+            if (oceanGlint && loadTextureFile("earth_water", "earth_water.png")) {
+                SphereRaster.Tex wt = texMip("earth_water");
+                sh.waterTex = wt.lv[0]; sh.wTw = wt.w[0]; sh.wTh = wt.h[0];
+            }
             sh.cloudSpin = cloudSpin;
             if (night != null) { sh.nightTex = night.px(); sh.nTw = night.w(); sh.nTh = night.h(); }
             if (atmo != null) { sh.atmo = atmo.slice(L[2], sunAlpha, 1 / rad); sh.lsx = lsx; sh.lsy = lsy; }
-            sh.exposure = exposure;
+            sh.exposure = viewExposure();
             sh.meter = metering ? this : null;
             parallelRows(0, win.rh, win.rw, sh::rows);
         }
@@ -5476,7 +5596,6 @@ public class SolarSystemSimulation extends JPanel
             Runnable store = () -> {
                 texHiPending.remove(key);
                 if (!ok) { texHiFile.remove(key); return; }
-                if (key.equals("earth_night")) keepOnlyCityLights(px[0]);
                 texHi.put(key, new TexLevel(px[0], wh[0], wh[1]));
                 while (texHi.size() > TEX_HI_KEEP) {
                     Iterator<String> it = texHi.keySet().iterator();
@@ -5499,8 +5618,14 @@ public class SolarSystemSimulation extends JPanel
      */
     /** Linear cloud-map value of the faint haze floor (code 0.12), which counts as clear sky. */
     static final double CLOUD_FLOOR = 0.0134;
-    /** City-light gain in linear light (1.7 on display codes before the switch to linear, ≈ 1.7^2.2). */
-    static final double NIGHT_GAIN = 3.2;
+    /**
+     * City-light gain in linear light. earth_night.jpg is NASA's Black Marble, a picture of the
+     * VIIRS night-time radiance. At the exposure that shows the day side, real city light (some
+     * 10⁻⁵ of sunlit ground) would be invisible, so the night side shows that picture as a
+     * dark-adapted eye would see it: brightened until a large city's core (the map's 99.9th
+     * percentile texel, 0.29) reaches about 3, which the tone curve takes to near white.
+     */
+    static final double NIGHT_GAIN = 10;
 
     static final class SphereShader {
         int[] out; int stride; SphereRaster.Window win;
@@ -5512,6 +5637,8 @@ public class SolarSystemSimulation extends JPanel
         boolean doShadows; double[] occ; int occN; double sunAlpha;
         boolean earthLike, oceanGlint; double hlx, hly, hlz;
         int[] cloudTex; int cTw, cTh; double cloudSpin;
+        /** Open water (earth_water.png: 1 water, 0 land), or null to tell water by its blue. */
+        int[] waterTex; int wTw, wTh;
         int[] nightTex; int nTw, nTh;
         Atmosphere.Slice atmo; double lsx, lsy;   // the atmosphere's table (or null), the Sun's screen direction
         double exposure = 1;                       // see SolarSystemSimulation.exposure
@@ -5528,6 +5655,7 @@ public class SolarSystemSimulation extends JPanel
                                      : (1 + 0.5 / rad) * (1 + 0.5 / rad);
             final float[] DEC = LinearLight.DECODE;
             final double E = exposure;
+            final double[] sl = new double[3];
             double sumL = 0, sumL2 = 0;
             for (int iy = y0; iy < y1; iy++) {
                 final int rowBase = iy * stride;
@@ -5570,9 +5698,15 @@ public class SolarSystemSimulation extends JPanel
                         double v = 0.5 - lat / Math.PI;
                         int rgb = SphereRaster.bilinear(tex, tw, th, u, v);
                         int sr = (rgb >> 16) & 0xFF, sg = (rgb >> 8) & 0xFF, sb = rgb & 0xFF;
-                        if (emissive) {
-                            double k = sunLimb ? LinearLight.sunLimb(nz) : 1;
-                            lr = DEC[sr] * k; lg = DEC[sg] * k; lb = DEC[sb] * k;
+                        if (emissive && sunLimb) {
+                            // The photosphere (SolarDisc): its true radiance, limb darkening per
+                            // channel, and granulation turning with the Sun.
+                            SolarDisc.limb(nz, sl);
+                            double q = Math.cos(lat), lo = lon - spin;
+                            double k = SolarDisc.RADIANCE * SolarDisc.granulation(q * Math.cos(lo), q * Math.sin(lo), Math.sin(lat), nz, rad);
+                            lr = sl[0] * k; lg = sl[1] * k; lb = sl[2] * k;
+                        } else if (emissive) {
+                            lr = DEC[sr]; lg = DEC[sg]; lb = DEC[sb];
                         } else {
                             // Linear light (see LinearLight): the map's codes decode to reflectance, the
                             // surface's photometric function weighs the sunlight, and the cast shadow takes
@@ -5621,12 +5755,15 @@ public class SolarSystemSimulation extends JPanel
                                 }
                                 lr = cr * kr; lg = cg * kg; lb = cb * kb;
 
-                                // Sunglint on open water (blue map pixels), where cloud lets the Sun through:
-                                // the Sun mirrored by the wave facets (LinearLight.oceanGlint), dimmed by the
-                                // eclipse and the air as the rest of the direct sunlight is.
-                                if (oceanGlint && sun > 0 && sb > sr + 8 && sb > sg + 4) {
+                                // Sunglint on open water (the GEBCO water mask; without it, blue map
+                                // pixels), where cloud lets the Sun through: the Sun mirrored by the wave
+                                // facets (LinearLight.oceanGlint), dimmed by the eclipse and the air as the
+                                // rest of the direct sunlight is.
+                                double water = waterTex != null ? (SphereRaster.bilinear(waterTex, wTw, wTh, u, v) & 0xFF) / 255.0
+                                        : sb > sr + 8 && sb > sg + 4 ? 1 : 0;
+                                if (oceanGlint && sun > 0 && water > 0) {
                                     double glint = LinearLight.oceanGlint(nx * hlx + ny * hly + nz * hlz, lx * hlx + ly * hly + lz * hlz, nz)
-                                            * (1 - cloud) * ecl;
+                                            * water * (1 - cloud) * ecl;
                                     lr += glint * tr; lg += glint * tg; lb += glint * tb;
                                 }
                                 // Night-side city lights (emissive), dimmed under cloud cover. Driven only by
@@ -5852,7 +5989,7 @@ public class SolarSystemSimulation extends JPanel
         final double inner = rad > 0.5 ? (1 - 0.5 / rad) * (1 - 0.5 / rad) : 0, outer = (1 + 0.5 / rad) * (1 + 0.5 / rad);
         final double ringScale = (lutN - 1) / (RING_OUTER - RING_INNER);
 
-        final double E = exposure;
+        final double E = viewExposure();
         final boolean meterOn = metering;
         parallelRows(0, win.rh, win.rw, (y0, y1) -> {
             double sumL = 0, sumL2 = 0;
@@ -6524,7 +6661,7 @@ public class SolarSystemSimulation extends JPanel
                 int screen = Math.min(getWidth(), getHeight());
                 double desired = screen * 0.6;
                 targetZoom = desired / (maxRadius * METERS_TO_PIXELS * 2);
-                targetZoom = Math.max(50.0, Math.min(targetZoom, 50000.0));
+                targetZoom = Math.max(50.0, Math.min(targetZoom, FREE_MAX_ZOOM));
             }
 
         } else if (followingPlanet && cameraFocusIndex >= 0) {
@@ -7421,6 +7558,7 @@ public class SolarSystemSimulation extends JPanel
         setSize(sc.width, sc.height);
         shadingEnabled = true; showAtmosphere = true; showRings = true;
         showLabels = sc.labels; showPlanetOrbits = sc.orbits;
+        skyCamera = sc.skyCamera;
         cinematicFrame = true;
         simulationPaused = true; autoZoomEnabled = false;
         followingPlanet = followingMoon = false; cameraIsApproaching = moonCameraIsApproaching = false;
@@ -7817,7 +7955,7 @@ public class SolarSystemSimulation extends JPanel
         int screen = Math.min(getWidth(), getHeight());
         double desired = screen * 0.6;
         targetZoom = desired / (maxRadius * METERS_TO_PIXELS * 2);
-        targetZoom = Math.max(50.0, Math.min(targetZoom, 50000.0));
+        targetZoom = Math.max(50.0, Math.min(targetZoom, FREE_MAX_ZOOM));
         currentZoom = targetZoom;
         if (bodyTree != null) syncTreeSelection();
     }

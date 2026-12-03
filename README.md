@@ -561,11 +561,29 @@ sine-law declination with no equation of time, which put it up to 4° off.
 
 ## The real star field
 
-The 3-D view's background is the real sky: the **Yale Bright Star Catalogue**
-(BSC5, 9096 stars — every naked-eye star) at its true direction, magnitude, colour
-(from B−V) and proper motion, with a Milky Way brightness map, all fixed at
-infinity so they turn with the camera but never parallax. **View → Constellation
-lines** adds the IAU figures.
+The 3-D view's background is the real sky, in physical units (`SkyLight`), fixed at
+infinity so it turns with the camera but never parallaxes:
+- every naked-eye star from the **Yale Bright Star Catalogue** (BSC5, 9096 stars), with
+  proper motion, and the 350 000 other **Tycho-2** stars to V = 10, as points;
+- the light of everything fainter (Tycho-2 below V = 10, and NASA's map of the 1.7 billion
+  **Gaia DR2** stars) as the diffuse Milky Way, calibrated from star counts: the
+  Sagittarius star cloud comes out at 20.7 mag/arcsec² (measured: about 20.5) and the whole
+  sky's starlight at V = −6.6.
+
+Each star is drawn with an energy-conserving point spread function: a sharp core and a faint
+wide halo, so bright stars look bigger without being drawn bigger. Its colour is its
+blackbody's (from B−V). The view shows the sky as a dark-adapted eye sees it: stars to about
+V = 6.5 and a faint, nearly colourless Milky Way. A cinematic can ask for `sky camera`, which
+exposes the sky with the bodies, so stars come out only in dark scenes such as an eclipse.
+**View → Constellation lines** adds the IAU figures.
+
+**The Sun** (`SolarDisc`) has its real radiance, some 46 000 times a sunlit white surface.
+Limb darkening and colour come from the photosphere's temperature profile, which matches
+measured limb darkening to a few percent. Granulation is drawn at its real cell size of
+1.3 Mm, and the Sun gets the same glare as the stars. Seen small, the Sun is a blinding white
+star. Zoom in until its disc fills the middle of the view and the exposure meters on it, as
+an eye or a camera would. The planets and stars then go dark, and the disc shows its
+surface.
 
 ## Sky from Earth
 
@@ -857,7 +875,14 @@ meter and adaptation, and that frames are averaged in linear light.
 - Planet, dwarf-planet, comet, asteroid and satellite states: **JPL Horizons**
   (Solar System Dynamics Group, JPL/Caltech).
 - Stars: **Yale Bright Star Catalogue, 5th revised ed.** (Hoffleit & Warren 1991),
-  CDS catalogue V/50 — `assets/sky/bsc5.csv`.
+  CDS catalogue V/50 — `assets/sky/bsc5.csv`; **Tycho-2** (Høg et al. 2000, *A&A* 355, L27;
+  CDS I/259) — `assets/sky/stars.bin.gz`.
+- Milky Way: NASA Scientific Visualization Studio 4851, "Deep Star Maps 2020", from ESA's
+  Gaia DR2 (ESA/Gaia/DPAC) — `assets/sky/milkyway_gaia.jpg`, built with the fainter Tycho-2
+  stars by `scripts/build_sky_assets.py`.
+- Surface maps and relief: see `assets/textures/ATTRIBUTION.md` (Solar System Scope, LRO
+  LROC and LOLA, MGS MOLA, Black Marble 2016, Blue Marble Next Generation and GEBCO), built
+  by `scripts/build_texture_assets.py`.
 - Constellation lines, label positions and the Milky Way outline:
   [d3-celestial](https://github.com/ofrohn/d3-celestial) © 2015 Olaf Frohn,
   BSD-3-Clause (`assets/sky/LICENSE-d3-celestial.txt`); the Milky Way contours are
@@ -899,11 +924,14 @@ src/PythonKernel.java            the Python process behind lesson code cells (ha
 src/CodeCell.java                one fill-in-the-blank Python cell of a lesson step
 src/GLSphereRenderer.java        GPU renderer for the 3-D view's bodies (high-range buffer, one pass a frame)
 src/SphereRaster.java            screen-aligned body rendering: visible window, mip-mapped maps, fast trig
+src/SkyLight.java                the sky in physical units: stars, Milky Way, point spread function
+src/SolarDisc.java               the Sun's photosphere: radiance, limb darkening, granulation
 src/tools/ScreenGrab.java        screenshot helper
 src/tools/FetchMissions.java     downloads + compresses spacecraft tracks from JPL Horizons
 src/tools/FetchElpMpp02.java     downloads + packs the ELP/MPP02 lunar series
 assets/textures/                 planet / moon / sun texture maps
-assets/sky/                      star catalogue, constellation data, Milky Way map
+assets/sky/                      star catalogues, constellation data, Milky Way maps
+scripts/                         build the sky and the measured surface maps from public data
 assets/moon/                     the ELP/MPP02 lunar series (35 901 terms)
 assets/missions/                 spacecraft tracks (*.trk.gz)
 src/Assets.java                  where assets/ is found, whatever the working directory

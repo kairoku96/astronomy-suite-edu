@@ -164,6 +164,15 @@ final class GLSphereRenderer implements GLEventListener {
     void setExposure(double k) { exposure = (float) k; }
 
     /**
+     * The share of the exposure the bodies are drawn with into the high-range buffer: all of it
+     * when it is below 1, none above. The buffer holds half floats (largest 65 504), and the
+     * Sun's disc is some 46 000 times a sunlit white surface; an exposure low enough to show its
+     * surface brings it into range, and what the buffer holds is then what is displayed, so it
+     * keeps half floats' precision. Above 1 (faint scenes) the buffer holds the light itself.
+     */
+    private float pre() { return Math.min(1f, exposure); }
+
+    /**
      * While on, each frame also measures its bodies' light before exposure (see {@link #meter}).
      * Off by default: it costs one pass over the frame.
      */
@@ -263,6 +272,7 @@ final class GLSphereRenderer implements GLEventListener {
             gl.glUniform1i(sphereProg.u("uSpec"), 4);
             gl.glUniform1i(sphereProg.u("uAtmo"), 5);
             gl.glUniform1i(sphereProg.u("uUmbra"), 6);
+            gl.glUniform1i(sphereProg.u("uWater"), 7);
             gl.glUseProgram(displayProg.id);
             gl.glUniform1i(displayProg.u("uHdr"), 0);
             if (meterProg != null) { gl.glUseProgram(meterProg.id); gl.glUniform1i(meterProg.u("uHdr"), 0); }
@@ -320,7 +330,7 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glActiveTexture(GL.GL_TEXTURE0);
         gl.glBindTexture(GL.GL_TEXTURE_2D, hdrTex);
         gl.glUniform2f(displayProg.u("uInvSize"), 1f / targetW, 1f / targetH);
-        gl.glUniform1f(displayProg.u("uExposure"), exposure);
+        gl.glUniform1f(displayProg.u("uExposure"), exposure / pre());
         for (Rectangle r : readRects) quad(gl, r.x, r.y, r.x + r.width, r.y + r.height, W, H);
 
         // 3. Read the rectangles back as packed ARGB: BGRA + UNSIGNED_INT_8_8_8_8_REV is
@@ -396,7 +406,8 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glReadPixels(0, 0, METER_W, METER_H, GL.GL_RGBA, GL.GL_FLOAT, px);
         double sl = 0, sl2 = 0;
         for (int i = 0; i < METER_W * METER_H; i++) { sl += px.get(4 * i); sl2 += px.get(4 * i + 1); }
-        meterSums[0] = sl; meterSums[1] = sl2;
+        double pr = pre();                               // back to the light before exposure
+        meterSums[0] = sl / pr; meterSums[1] = sl2 / (pr * pr);
     }
 
     private static void quad(GL2 gl, double x0, double y0, double x1, double y1, int W, int H) {
@@ -417,6 +428,7 @@ final class GLSphereRenderer implements GLEventListener {
         int nrm = s.emissive ? 0 : optionalTexture(gl, GL.GL_TEXTURE3, s.key + "_normal", s.key + "_normal.jpg", s);
         int spc = s.emissive ? 0 : optionalTexture(gl, GL.GL_TEXTURE4, s.key + "_specular", s.key + "_specular.jpg", s);
         int hasNight = 0, hasClouds = 0;
+        int water = s.oceanGlint ? optionalTexture(gl, GL.GL_TEXTURE7, "earth_water", "earth_water.png", s) : 0;
         if (s.earth && s.nightRGB != null) { bindTexture(gl, GL.GL_TEXTURE1, "earth_night", s.nightRGB, s.nightW, s.nightH, s.nightLod, true); hasNight = 1; }
         if (s.earth && s.cloudRGB != null) { bindTexture(gl, GL.GL_TEXTURE2, "earth_clouds", s.cloudRGB, s.cloudW, s.cloudH, s.cloudLod, true); hasClouds = 1; }
         gl.glActiveTexture(GL.GL_TEXTURE0);
@@ -425,8 +437,9 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glUniform3f(p.u("uA"), (float) s.a[0], (float) s.a[1], (float) s.a[2]);
         gl.glUniform3f(p.u("uB"), (float) s.b[0], (float) s.b[1], (float) s.b[2]);
         gl.glUniform3f(p.u("uL"), (float) s.light[0], (float) s.light[1], (float) s.light[2]);
-        gl.glUniform1f(p.u("uSpin"), (float) s.spin);
-        gl.glUniform1f(p.u("uCloudSpin"), (float) s.cloudSpin);
+        // Spin angles grow without bound with the date; a float keeps them exact only near 0.
+        gl.glUniform1f(p.u("uSpin"), (float) Math.IEEEremainder(s.spin, 2 * Math.PI));
+        gl.glUniform1f(p.u("uCloudSpin"), (float) Math.IEEEremainder(s.cloudSpin, 2 * Math.PI));
         gl.glUniform1f(p.u("uLunarL"), (float) s.lunarL);
         gl.glUniform1i(p.u("uEmissive"), s.emissive ? 1 : 0);
         gl.glUniform1i(p.u("uSunLimb"), s.sunLimb ? 1 : 0);
@@ -444,6 +457,7 @@ final class GLSphereRenderer implements GLEventListener {
         if (hasClouds == 1) gl.glUniform2f(p.u("uCloudSize"), s.cloudW, s.cloudH);
         gl.glUniform1i(p.u("uHasClouds"), hasClouds);
         gl.glUniform1i(p.u("uOceanGlint"), s.oceanGlint ? 1 : 0);
+        gl.glUniform1i(p.u("uHasWater"), water);
         gl.glUniform1i(p.u("uHasNormal"), nrm);
         gl.glUniform1i(p.u("uHasSpec"), spc);
         int occN = s.occ == null ? 0 : Math.min(s.occN, 8);
@@ -473,6 +487,11 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glActiveTexture(GL.GL_TEXTURE0);
         discMapping(gl, p, s.cx, s.cy, s.radX, s.radY, H);
         gl.glUniform1f(p.u("uRad"), (float) (0.5 * (s.radX + s.radY)));
+        gl.glUniform1f(p.u("uPre"), pre());
+        if (s.sunLimb) {
+            gl.glUniform1f(p.u("uSunL"), (float) SolarDisc.RADIANCE);
+            gl.glUniform3fv(p.u("uLimb"), SolarDisc.N + 1, SolarDisc.LIMB, 0);
+        }
         quad(gl, s.x0, s.y0, s.x0 + s.w, s.y0 + s.h, frameW, H);
     }
 
@@ -740,7 +759,8 @@ final class GLSphereRenderer implements GLEventListener {
         "const float PI = 3.14159265358979;\n" +
         "const float OCEAN_SLOPE2 = " + LinearLight.OCEAN_SLOPE2 + ";\n" +
         "const float MU0_MIN = " + Atmosphere.MU0_MIN + ";\n" +
-        "uniform sampler2D uDiffuse, uNight, uClouds, uNormal, uSpec, uAtmo;\n" +
+        "uniform sampler2D uDiffuse, uNight, uClouds, uNormal, uSpec, uAtmo, uWater;\n" +
+        "uniform int uHasWater;\n" +
         "uniform vec3 uPole, uA, uB, uL;\n" +
         "uniform float uSpin, uCloudSpin, uLunarL, uShineL;\n" +
         "uniform int uEmissive, uSunLimb, uEarth, uHasNight, uHasClouds, uOceanGlint, uHasNormal, uHasSpec, uOccN, uHasShine, uHasAtmo;\n" +
@@ -752,6 +772,10 @@ final class GLSphereRenderer implements GLEventListener {
         "uniform float uSunAlpha;\n" +
         "uniform vec2 uScale, uOff;\n" +
         "uniform float uRad;\n" +
+        // The part of the exposure below 1, applied here (see pre()).
+        "uniform float uPre;\n" +
+        "uniform float uSunL;\n" +
+        SolarDisc.GLSL +
         "uniform vec4 uAtmoDim;\n" +
         "uniform float uAtmoRows, uAtmoTop;\n" +
         "uniform vec2 uLs;\n" +
@@ -882,9 +906,12 @@ final class GLSphereRenderer implements GLEventListener {
         "  vec3 base = MAG(uDiffuse, vec2(u, v), uDiffSize);\n" +
         "  vec3 col;\n" +
         "  float ecl = 1.0;\n" +
-        "  if (uEmissive == 1){\n" +
+        "  if (uEmissive == 1 && uSunLimb == 1){\n" +
+          // The photosphere (SolarDisc): true radiance, limb darkening per channel, granulation.
+        "    float cl = cos(lat), lo = lon - uSpin;\n" +
+        "    col = sunLimb(nz) * (uSunL * sunGranulation(vec3(cl*cos(lo), cl*sin(lo), sin(lat)), nz, uRad));\n" +
+        "  } else if (uEmissive == 1){\n" +
         "    col = base;\n" +
-        "    if (uSunLimb == 1) col *= (2.0 + 3.0*nz) / 5.0;\n" +
         "  } else {\n" +
         "    vec3 Nsh = N;\n" +
         "    if (uHasNormal == 1){\n" +
@@ -932,7 +959,10 @@ final class GLSphereRenderer implements GLEventListener {
         "      }\n" +
         "      col = s*light;\n" +
               // Sunglint (mirror of LinearLight.oceanGlint): Cox-Munk wave slopes, Fresnel of water.
-        "      if (uOceanGlint == 1 && sun > 0.0 && enc.b > enc.r + 0.03137 && enc.b > enc.g + 0.01568){\n" +
+              // Open water: the GEBCO mask, or (without it) blue map pixels.
+        "      float water = uHasWater == 1 ? TEX(uWater, vec2(u, v)).r\n" +
+        "                  : (enc.b > enc.r + 0.03137 && enc.b > enc.g + 0.01568 ? 1.0 : 0.0);\n" +
+        "      if (uOceanGlint == 1 && sun > 0.0 && water > 0.0){\n" +
         "        vec3 H = normalize(uL + vec3(0.0,0.0,1.0));\n" +
         "        float ndoth = dot(N, H), ldoth = dot(uL, H);\n" +
         "        if (ndoth > 0.0 && ldoth > 0.0){\n" +
@@ -940,7 +970,7 @@ final class GLSphereRenderer implements GLEventListener {
         "          float m = 1.0 - ldoth, m2 = m*m;\n" +
         "          float rho = 0.02 + 0.98*m2*m2*m;\n" +
         "          float g = rho*exp(-t)/OCEAN_SLOPE2 / (4.0*max(N.z, 0.05)*c2*c2);\n" +
-        "          col += g * (1.0 - cloud) * ecl * tsun;\n" +
+        "          col += g * water * (1.0 - cloud) * ecl * tsun;\n" +
         "        }\n" +
         "      }\n" +
         "      if (uHasNight == 1){\n" +
@@ -948,13 +978,13 @@ final class GLSphereRenderer implements GLEventListener {
         "        if (nightW > 0.001){\n" +
         "          nightW *= (1.0 - cloud*0.7);\n" +
         "          vec3 np = MAG(uNight, vec2(u, v), uNightSize);\n" +
-        "          col += np * (3.2 * nightW);\n" +
+        "          col += np * (" + (float) SolarSystemSimulation.NIGHT_GAIN + " * nightW);\n" +
         "        }\n" +
         "      }\n" +
         "    }\n" +
         "  }\n" +
           // Values above white are kept: the display pass rolls them off.
-        "  gl_FragColor = vec4(col*FT + sky*(r < 1.0 ? ecl : 1.0), A);\n" +
+        "  gl_FragColor = vec4((col*FT + sky*(r < 1.0 ? ecl : 1.0)) * uPre, A);\n" +
         "}\n" +
         "";
     }

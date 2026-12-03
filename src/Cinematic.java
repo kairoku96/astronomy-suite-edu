@@ -21,6 +21,8 @@ import java.util.Locale;
  * start 2025-09-07T16:00Z # the clock at the first key, UTC
  * labels off              # (default off; likewise "orbits")
  * adapt 0.5               # auto exposure: eye-adaptation time constant, seconds
+ * sky eye                 # the stars as a dark-adapted eye sees them (default), or "camera":
+ *                         # at the bodies' exposure, so a shot of a sunlit planet shows none
  *
  * at 0   target Earth span 3 R yaw 20 pitch 70 exposure 0
  * at 6   span 1.5 R yaw 60
@@ -77,6 +79,7 @@ final class Cinematic {
         boolean labels = false, orbits = false;
         String video = "auto";  // write an MP4 with ffmpeg: auto (if found), on, off
         double adapt = 0.5;     // auto-exposure time constant (s)
+        boolean skyCamera = false;   // sky at the frame's exposure (camera) or as the eye sees it
         double start = Double.NaN;
         final List<Key> keys = new ArrayList<>();
 
@@ -215,6 +218,11 @@ final class Cinematic {
                 if (!s.video.matches("auto|on|off")) throw new IllegalArgumentException("video auto, on or off");
             }
             case "adapt" -> s.adapt = Double.parseDouble(arg(w, 1));
+            case "sky" -> s.skyCamera = switch (arg(w, 1).toLowerCase(java.util.Locale.ROOT)) {
+                case "camera" -> true;
+                case "eye" -> false;
+                default -> throw new IllegalArgumentException("sky is eye or camera, not " + arg(w, 1));
+            };
             case "at" -> s.keys.add(parseKey(w));
             default -> throw new IllegalArgumentException("unknown setting '" + w[0] + "'");
         }
