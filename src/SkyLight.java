@@ -431,15 +431,19 @@ final class SkyLight {
 
     /**
      * The halo of the point spread function round a bright disc of radius {@code r} pixels at
-     * (sx, sy), whose pixel-summed light is (er, eg, eb): a star's halo ({@link #splat}), taken
-     * from the disc's edge rather than its centre, so it falls off as a point's at a distance
-     * and starts at the limb. Inside the disc nothing is added (the disc is drawn by itself),
-     * and nothing beyond {@code reach} pixels or outside rows [y0, y1).
+     * (sx, sy), whose pixel-summed light is (er, eg, eb), and over the disc itself (glare veils
+     * the disc too, which shows where a body in front hides part of it). It is the lesser of two
+     * limits of the halo convolved with a uniform disc, each an upper bound. Far from the disc,
+     * or for a disc small beside the halo's core, it is a star's halo ({@link #splat}) measured
+     * from the disc's edge. Near a large disc's limb, it is the halo of a half-plane of the
+     * disc's surface brightness L: for this halo, HALO L (1/2 - atan(x / r0) / pi) at x pixels
+     * outside the limb (negative inside). So it is HALO L / 2 at the limb and HALO L deep inside.
+     * Nothing is added beyond {@code reach} pixels or outside rows [y0, y1).
      */
     static void discHalo(float[] buf, int w, int y0, int y1, double sx, double sy, double r, double reach,
                          double er, double eg, double eb) {
         double k = HALO * 0.5 / (Math.PI * HALO_R0 * HALO_R0), inv = 1 / (HALO_R0 * HALO_R0);
-        float hr = (float) (er * k), hg = (float) (eg * k), hb = (float) (eb * k);
+        double plane = r > 0 ? HALO / (Math.PI * r * r) : Double.POSITIVE_INFINITY;   // per unit of pixel-summed light
         int x0 = Math.max(0, (int) Math.floor(sx - reach)), x1 = Math.min(w - 1, (int) Math.ceil(sx + reach));
         double r2 = r * r, reach2 = reach * reach;
         for (int py = y0; py < y1; py++) {
@@ -447,11 +451,12 @@ final class SkyLight {
             if (dy2 > reach2) continue;
             for (int px = x0; px <= x1; px++) {
                 double dx = px + 0.5 - sx, d2 = dx * dx + dy2;
-                if (d2 <= r2 || d2 > reach2) continue;
-                double q = 1 + (d2 - r2) * inv;
-                float wgt = (float) (1 / (q * Math.sqrt(q)));
+                if (d2 > reach2) continue;
+                double q = d2 <= r2 ? 1 : 1 + (d2 - r2) * inv;
+                double wgt = k / (q * Math.sqrt(q));
+                if (r > 0) wgt = Math.min(wgt, plane * (0.5 - Math.atan((Math.sqrt(d2) - r) / HALO_R0) / Math.PI));
                 int o = (py * w + px) * 3;
-                buf[o] += hr * wgt; buf[o + 1] += hg * wgt; buf[o + 2] += hb * wgt;
+                buf[o] += (float) (er * wgt); buf[o + 1] += (float) (eg * wgt); buf[o + 2] += (float) (eb * wgt);
             }
         }
     }

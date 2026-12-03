@@ -35,8 +35,10 @@ flat data-table color.
   Generation's topography and bathymetry maps (R. Stöckli, NASA Earth Observatory), from
   GEBCO_08 (General Bathymetric Chart of the Oceans) and SRTM elevation: open water for the
   ocean glint, and normals from land elevation.
-- `earth_clouds.jpg` — NASA Visible Earth Blue Marble cloud composite (2048×1024).
-  https://visibleearth.nasa.gov/images/57747/blue-marble-clouds
+- `earth_clouds.jpg` (8192 × 4096) — NASA Visible Earth Blue Marble cloud composite (MODIS),
+  https://visibleearth.nasa.gov/images/57747/blue-marble-clouds, from Solar System Scope's 8K
+  copy (https://www.solarsystemscope.com/textures/, CC BY 4.0), with its levels matched to
+  NASA's own 2048 × 1024 release, since the renderer reads the map's linear value as cloud cover.
 
 NASA imagery is not copyrighted and may be used freely (with attribution) per NASA
 media guidelines. The night lights and clouds are an emissive night-side layer and a

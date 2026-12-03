@@ -4,6 +4,7 @@ import javax.swing.tree.*;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.geom.AffineTransform;
+import java.awt.geom.Area;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.Point2D;
@@ -1282,9 +1283,16 @@ public class SolarSystemSimulation extends JPanel
     double sunAdapt = 1;
     /** The exposure this frame is drawn with: {@link #exposure} times {@link #sunAdapt}. */
     double viewExposure() { return exposure * sunAdapt; }
-    /** The Sun on screen this frame (screen pixels), for its glare in the sky layer. */
-    private boolean sunGlare;
+    /** The Sun on screen this frame (view pixels): its glare, and whether it is drawn as a disc. */
+    private boolean sunGlare, sunDisc;
     private double sunGX, sunGY, sunGR;
+    /** Bodies drawn this frame over the Sun's disc, as [x, y, radius] in view pixels: they hide its light. */
+    private final java.util.List<double[]> sunOccluders = new ArrayList<>();
+
+    /** Note a body drawn at (x, y) with radius r (view pixels), if it covers part of the Sun. */
+    private void noteSunOccluder(double x, double y, double r) {
+        if (sunGlare && Math.hypot(x - sunGX, y - sunGY) < r + Math.max(sunGR, 1)) sunOccluders.add(new double[]{x, y, r});
+    }
     /**
      * Light refracted into Earth's shadow for the next sphere drawn (see {@link UmbraLight}), or
      * null, and that sphere's radius in Earth radii; set just before drawing Earth's Moon.
@@ -2115,13 +2123,10 @@ public class SolarSystemSimulation extends JPanel
             bg.dispose();
             skyBackgroundKey = key;
         }
-        Rectangle glare = sunGlare ? withSunGlare(dw, dh, sx, sy) : null;
         boolean dev = device && (sx != 1 || sy != 1);
         int ox = dev ? (int) Math.round(at.getTranslateX()) : 0, oy = dev ? (int) Math.round(at.getTranslateY()) : 0;
         if (dev) g2.setTransform(new AffineTransform());
         g2.drawImage(skyBackground, ox, oy, null);
-        if (glare != null)
-            g2.drawImage(skyFrame.getSubimage(glare.x, glare.y, glare.width, glare.height), ox + glare.x, oy + glare.y, null);
         if (dev) g2.setTransform(at);
     }
 
@@ -2130,48 +2135,104 @@ public class SolarSystemSimulation extends JPanel
         return Math.pow(2, Math.round(Math.log(sunAdapt) / Math.log(2) * 8) / 8.0);
     }
 
-    private BufferedImage skyFrame;
+    private BufferedImage glareImage;
     private float[] glareLinear;
+    /** The Sun's colour, a 5772 K blackbody (D65 white balance, unit luminance): faintly warm white. */
+    private static final double[] SUN_RGB = new double[3];
+    static { SkyLight.blackbody(5772, SUN_RGB); }
 
     /**
-     * The cached sky with the Sun's glare added in linear light: the halo of the same point
-     * spread function the stars have ({@link SkyLight#splat}), carrying the light of the whole
-     * disc at the frame's exposure. A disc under two pixels across is drawn here as a point,
-     * core and halo; a larger one gets the halo round its edge and is drawn by the sphere
-     * renderer on top. Only the box the glare reaches is drawn (into {@link #skyFrame}); the
-     * caller lays it over the cached sky. Returns that box, or null.
+     * The Sun's glare: the halo of the same point spread function the stars have
+     * ({@link SkyLight#splat}), carrying the light of the whole disc at the frame's exposure, in
+     * the Sun's colour. A disc under two pixels across is drawn here as a point, core and halo; a
+     * larger one gets the halo round its edge (the disc itself is a sphere, drawn with the bodies).
+     * Glare is light scattered in the eye or the lens, so it is laid over the whole finished scene,
+     * the orbits and the bodies too: lines that pass near the Sun are lost in its glow, as anything
+     * faint beside it would be. Laid over in display values as a screen blend (the glare's light
+     * added, then held under white).
      */
-    private Rectangle withSunGlare(int dw, int dh, double sx, double sy) {
-        double cx = sunGX * sx, cy = sunGY * sy, r = sunGR * Math.sqrt(sx * sy);
-        double e = viewExposure() * SolarDisc.RADIANCE * Math.PI * r * r;   // the disc's pixel-summed light
+    private void drawSunGlare(Graphics2D g2) {
+        AffineTransform at = g2.getTransform();
+        boolean device = at.getShearX() == 0 && at.getShearY() == 0 && at.getScaleX() > 0 && at.getScaleY() > 0;
+        double sx = device ? at.getScaleX() : 1, sy = device ? at.getScaleY() : 1;
+        int dw = (int) Math.ceil(getWidth() * sx), dh = (int) Math.ceil(getHeight() * sy);
+        // Only the part of the disc that no body hides gives light: it is taken as a disc of the
+        // same area at its centroid (the whole disc, when nothing is in front of it).
+        double[] vis = visibleSun();
+        if (vis[2] <= 0) return;
+        double cx = vis[0] * sx, cy = vis[1] * sy, r = sunGR * Math.sqrt(vis[2]) * Math.sqrt(sx * sy);
+        double e = viewExposure() * SolarDisc.RADIANCE * Math.PI * sunGR * sunGR * sx * sy * vis[2];   // the light that reaches us
         boolean point = sunGR <= 2;
         double reach0 = SkyLight.haloReach(e, point ? 0 : r);
         final double reach = point ? Math.min(reach0, 256 + 4) : reach0;
         int x0 = Math.max(0, (int) Math.floor(cx - reach)), x1 = Math.min(dw, (int) Math.ceil(cx + reach) + 1);
         int y0 = Math.max(0, (int) Math.floor(cy - reach)), y1 = Math.min(dh, (int) Math.ceil(cy + reach) + 1);
-        if (x0 >= x1 || y0 >= y1 || e < 1e-4) return null;
-        if (skyFrame == null || skyFrame.getWidth() != dw || skyFrame.getHeight() != dh) {
-            skyFrame = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
-            glareLinear = new float[dw * dh * 3];
-        }
+        if (dw < 1 || dh < 1 || x0 >= x1 || y0 >= y1 || e < 1e-4) return;
+        if (glareLinear == null || glareLinear.length != dw * dh * 3) glareLinear = new float[dw * dh * 3];
+        int bw = x1 - x0, bh = y1 - y0;
+        if (glareImage == null || glareImage.getWidth() < bw || glareImage.getHeight() < bh)
+            glareImage = new BufferedImage(Math.max(bw, glareImage == null ? 0 : glareImage.getWidth()),
+                    Math.max(bh, glareImage == null ? 0 : glareImage.getHeight()), BufferedImage.TYPE_INT_ARGB_PRE);
         float[] gl = glareLinear;
-        if (point) SkyLight.splat(gl, dw, dh, cx, cy, e, e, e);
-        else java.util.stream.IntStream.range(y0, y1).parallel().forEach(y -> SkyLight.discHalo(gl, dw, y, y + 1, cx, cy, r, reach, e, e, e));
-        int[] src = ((DataBufferInt) skyBackground.getRaster().getDataBuffer()).getData();
-        int[] dst = ((DataBufferInt) skyFrame.getRaster().getDataBuffer()).getData();
-        float[] D = LinearLight.DECODE;
+        double er = e * SUN_RGB[0], eg = e * SUN_RGB[1], eb = e * SUN_RGB[2];
+        if (point) SkyLight.splat(gl, dw, dh, cx, cy, er, eg, eb);
+        else java.util.stream.IntStream.range(y0, y1).parallel().forEach(y -> SkyLight.discHalo(gl, dw, y, y + 1, cx, cy, r, reach, er, eg, eb));
+        int[] dst = ((DataBufferInt) glareImage.getRaster().getDataBuffer()).getData();
+        int stride = glareImage.getWidth();
         java.util.stream.IntStream.range(y0, y1).parallel().forEach(y -> {
-            for (int x = x0; x < x1; x++) {
-                int i = y * dw + x, o = i * 3;
-                float gr = gl[o], gg = gl[o + 1], gb = gl[o + 2];
-                int p = src[i];
-                if (gr == 0 && gg == 0 && gb == 0) { dst[i] = p; continue; }
+            double[] c = new double[3];
+            for (int x = x0, o = (y * dw + x0) * 3, d = (y - y0) * stride; x < x1; x++, o += 3, d++) {
+                c[0] = gl[o]; c[1] = gl[o + 1]; c[2] = gl[o + 2];
+                if (c[0] == 0 && c[1] == 0 && c[2] == 0) { dst[d] = 0; continue; }
                 gl[o] = gl[o + 1] = gl[o + 2] = 0;
-                dst[i] = LinearLight.encode(D[(p >> 16) & 0xFF] + gr) << 16
-                        | LinearLight.encode(D[(p >> 8) & 0xFF] + gg) << 8 | LinearLight.encode(D[p & 0xFF] + gb);
+                int cr = LinearLight.encode(c[0]), cg = LinearLight.encode(c[1]), cb = LinearLight.encode(c[2]);
+                int a = Math.max(cr, Math.max(cg, cb));
+                dst[d] = a << 24 | cr << 16 | cg << 8 | cb;
             }
         });
-        return new Rectangle(x0, y0, x1 - x0, y1 - y0);
+        Composite comp = g2.getComposite();
+        g2.setComposite(AlphaComposite.SrcOver);
+        boolean dev = device && (sx != 1 || sy != 1);
+        int ox = dev ? (int) Math.round(at.getTranslateX()) : 0, oy = dev ? (int) Math.round(at.getTranslateY()) : 0;
+        if (dev) g2.setTransform(new AffineTransform());
+        g2.drawImage(glareImage.getSubimage(0, 0, bw, bh), ox + x0, oy + y0, null);
+        if (dev) g2.setTransform(at);
+        g2.setComposite(comp);
+    }
+
+    /**
+     * The part of the Sun's disc that no body drawn over it hides: {x, y, f}, its centroid (view
+     * pixels) and the fraction of the disc it is. Sampled on a grid over the disc.
+     */
+    private double[] visibleSun() {
+        if (sunOccluders.isEmpty()) return new double[]{sunGX, sunGY, 1};
+        int n = sunGR < 0.5 ? 1 : 24;
+        double r = Math.max(sunGR, 1e-6), sx = 0, sy = 0;
+        int in = 0, seen = 0;
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++) {
+                double u = n == 1 ? 0 : (i + 0.5) / n * 2 - 1, v = n == 1 ? 0 : (j + 0.5) / n * 2 - 1;
+                if (u * u + v * v > 1) continue;
+                in++;
+                double x = sunGX + u * r, y = sunGY + v * r;
+                boolean hidden = false;
+                for (double[] o : sunOccluders)
+                    if ((x - o[0]) * (x - o[0]) + (y - o[1]) * (y - o[1]) < o[2] * o[2]) { hidden = true; break; }
+                if (!hidden) { seen++; sx += x; sy += y; }
+            }
+        return seen == 0 ? new double[]{sunGX, sunGY, 0} : new double[]{sx / seen, sy / seen, seen / (double) in};
+    }
+
+    /**
+     * {@code g2}'s clip with the Sun's disc left out, or null when the Sun is not drawn as a disc:
+     * orbits, belts and the like are drawn with it, so their lines do not cross the photosphere.
+     */
+    private Shape clipOutSun(Graphics2D g2) {
+        if (!sunDisc) return null;
+        Shape c = g2.getClip();
+        Area a = new Area(c != null ? c : new Rectangle(0, 0, getWidth(), getHeight()));
+        a.subtract(new Area(new Ellipse2D.Double(sunGX - sunGR, sunGY - sunGR, 2 * sunGR, 2 * sunGR)));
+        return a;
     }
 
     /**
@@ -2250,16 +2311,16 @@ public class SolarSystemSimulation extends JPanel
                 : lessonActive() && sunR >= LESSON_SUN_METER_R ? SUN_METER_TARGET / SolarDisc.RADIANCE
                 : sunAdaptation(sunCX, sunCY, sunR, getWidth(), getHeight());
         sunGlare = sunVisible && shadingEnabled;
+        sunDisc = sunVisible && sunR >= 1;
         sunGX = sunCX; sunGY = sunCY; sunGR = sunR;
+        sunOccluders.clear();
 
         // The bodies go to the GPU, if it is on: the sky into its canvas, the rest of the scene
         // into an overlay laid over the bodies at the end (see beginGpuFrame).
         g2 = beginGpuFrame(g2);
 
-        // Deep-space background + starfield, with the Sun's glare (or, when its disc is under
-        // two pixels across, the Sun itself as a point).
+        // Deep-space background + starfield.
         drawStarfield(g2, getWidth(), getHeight());
-        sunGlare = false;
 
         // From here on the scene paints into the GPU frame's overlay.
         g2 = toGpuOverlay(g2);
@@ -2269,7 +2330,7 @@ public class SolarSystemSimulation extends JPanel
         Paint oldPaint = g2.getPaint();
         boolean sunTextured = sunVisible && sunR > 2 && drawTexturedSphere(g2, "sun", sunCX, sunCY, sunR,
                 obliquityPole(0.0), spinAngle(SUN_ROTATION_H), true, 0, 0, 1);   // emissive: light direction unused
-        if (sunVisible && !sunTextured && !(shadingEnabled && sunR <= 2)) {   // (a point Sun is in the sky layer)
+        if (sunVisible && !sunTextured && !(shadingEnabled && sunR <= 2)) {   // (a point Sun is drawn with its glare)
             g2.setPaint(new RadialGradientPaint(
                     new Point2D.Double(sunCX - sunR * 0.25, sunCY - sunR * 0.25), (float) Math.max(1.0, sunR),
                     new float[]{0f, 0.6f, 1f},
@@ -2278,12 +2339,17 @@ public class SolarSystemSimulation extends JPanel
             g2.setPaint(oldPaint);
         }
 
+        // Lines in the scene (belts, ice lines, orbits) stop at the Sun's disc.
+        Shape sceneClip = g2.getClip(), sunClip = clipOutSun(g2);
+
         // Draw asteroid belt and Kuiper belt as rings
+        if (sunClip != null) g2.setClip(sunClip);
         drawAsteroidBeltRing(g2, cx, cy);
         drawKuiperBeltRing(g2, cx, cy);
 
         // Draw ice lines
         drawIceLines(g2, cx, cy);
+        if (sunClip != null) g2.setClip(sceneClip);
 
         // Draw planets and moons, far side first so nearer bodies occlude farther ones
         // (painter's algorithm) — the depth cue that makes the tilted view read as 3-D.
@@ -2325,7 +2391,10 @@ public class SolarSystemSimulation extends JPanel
             // Draw orbit (respect visibility toggle). drawOrbitRing culls by the ring's true
             // projected bounding box and returns whether it is on screen, so a tilted/zoomed-in
             // orbit stays visible instead of being wrongly hidden.
-            if (showPlanetOrbits && drawOrbitRing(g2, i)) {
+            if (sunClip != null) g2.setClip(sunClip);
+            boolean orbitShown = showPlanetOrbits && drawOrbitRing(g2, i);
+            if (sunClip != null) g2.setClip(sceneClip);
+            if (orbitShown) {
                 // Perihelion (E=0) and aphelion (E=π) of the current inclined ellipse,
                 // projected through the same 3-D transform as the orbit ring.
                 if (showPerihelionAphelion) {
@@ -2435,7 +2504,7 @@ public class SolarSystemSimulation extends JPanel
             if (pr > 2 && hasTexture(texKey)) {
                 if (i == 5) {   // Saturn: raytraced sphere + textured ring + mutual shadows
                     textured = drawSaturn(g2, px, py, pr, planetSpin(i),
-                            !shadingEnabled, showRings, pL[0], pL[1], pL[2]);
+                            !shadingEnabled, showRings, pL[0], pL[1], pL[2], atmo, sunAngR);
                 } else {
                     // Spin anchored to the body's real orientation: Earth is phase-locked to the
                     // wall clock, the other planets to their IAU prime-meridian model, so the
@@ -2546,6 +2615,10 @@ public class SolarSystemSimulation extends JPanel
 
         // The scene is complete: draw its bodies and lay the overlay over them.
         g2 = endGpuFrame(g2);
+
+        // The Sun's glare, over the finished scene (or, when its disc is under two pixels
+        // across, the Sun itself as a point).
+        if (sunGlare) drawSunGlare(g2);
 
         // Place all collected body labels in one non-overlapping pass (over every body).
         drawPendingLabels(g2);
@@ -5102,6 +5175,11 @@ public class SolarSystemSimulation extends JPanel
 
     /** Flat surface colour for moons that have no texture map (a neutral rock grey). */
     private static final int MOON_FLAT_RGB = 0xFFB5B0A8;
+    /**
+     * Titan's disc, the top of its haze: reflectance 1.5 × its geometric albedo (a Lambert disc's
+     * ratio) of 0.26, 0.20 and 0.10 at 650, 550 and 440 nm (Karkoschka 1994), as sRGB codes.
+     */
+    private static final int TITAN_FLAT_RGB = 0xFFA8956C;
 
     /**
      * Register (once) a tiny solid-colour texture so a body without a surface map can still be
@@ -5414,6 +5492,7 @@ public class SolarSystemSimulation extends JPanel
         if (!loadTexture(key)) return false;
         int R = (int) Math.ceil(pr);
         if (R < 2) return false;
+        if (!emissive) noteSunOccluder(px, py, pr);
 
         // The body is shaded straight onto the screen's pixel grid, over only the part of its
         // disc (and glow) that is on screen — in device pixels, so HiDPI displays get their full
@@ -5931,13 +6010,16 @@ public class SolarSystemSimulation extends JPanel
 
     private boolean drawSaturn(Graphics2D g2, double px, double py, double pr,
                                double spin, boolean emissive, boolean drawRing,
-                               double lx0, double ly0, double lz0) {
+                               double lx0, double ly0, double lz0, Atmosphere atmo, double sunAlpha) {
         if (!loadTexture("saturn")) return false;
         int[] lut = drawRing ? loadRingLut() : null;
         int lutN = (lut != null) ? lut.length : 0;
+        if (emissive) atmo = null;
 
         double half = (lut != null) ? RING_OUTER : 1.05;      // half-extent in planet radii
+        if (atmo != null) half = Math.max(half, 1 + atmo.top + 1.5 / pr);
         if ((int) Math.ceil(2 * half * pr) + 1 < 4) return false;
+        noteSunOccluder(px, py, pr);
         // Shaded straight onto the screen's pixel grid over the part of the system on screen;
         // culled before anything is shaded when none of it is.
         SphereRaster.Window win = SphereRaster.window(g2, px, py, half * pr, half * pr, getWidth(), getHeight());
@@ -5954,6 +6036,11 @@ public class SolarSystemSimulation extends JPanel
         if (ln < 1e-9) ln = 1;
         double lx = lx0 / ln, ly = ly0 / ln, lz = lz0 / ln;   // view-frame Sun direction (exact)
         double lDotPole = lx * pX + ly * pY + lz * pZ;
+        // The atmosphere (see Atmosphere), as drawTexturedSphere shades it: its light and its
+        // dimming of the cloud deck under it, against the Sun's direction on screen.
+        final Atmosphere.Slice air = atmo != null ? atmo.slice(lz, sunAlpha, 1 / rad) : null;
+        double lsn = Math.hypot(lx, ly);
+        final double lsx = lsn > 1e-12 ? lx / lsn : 1, lsy = lsn > 1e-12 ? ly / lsn : 0;
         // Ring photometry: a thin slab of single-scattering particles (Chandrasekhar's
         // Lommel–Seeliger slab). μ0 = sine of the Sun's elevation above the ring plane,
         // μ = the viewer's; τ (normal optical depth) comes from the ring map's opacity. The lit
@@ -5986,13 +6073,16 @@ public class SolarSystemSimulation extends JPanel
         int stride = SphereRaster.stride();
         final boolean ringPlane = lut != null && Math.abs(pZ) > 1e-6;
         final boolean ringShadow = lut != null && Math.abs(lDotPole) > 1e-6;
-        final double inner = rad > 0.5 ? (1 - 0.5 / rad) * (1 - 0.5 / rad) : 0, outer = (1 + 0.5 / rad) * (1 + 0.5 / rad);
+        final double inner = rad > 0.5 ? (1 - 0.5 / rad) * (1 - 0.5 / rad) : 0;
+        final double outer = air != null ? (1 + air.topF) * (1 + air.topF) : (1 + 0.5 / rad) * (1 + 0.5 / rad);
         final double ringScale = (lutN - 1) / (RING_OUTER - RING_INNER);
 
         final double E = viewExposure();
         final boolean meterOn = metering;
         parallelRows(0, win.rh, win.rw, (y0, y1) -> {
             double sumL = 0, sumL2 = 0;
+            final double[] gr = new double[4], sky = new double[4], ts = new double[4], es = new double[4];
+            final float[] DEC = LinearLight.DECODE;
             for (int iy = y0; iy < y1; iy++) {
                 double y = -(win.py(iy) - win.cy) * invRy;
                 int rowBase = iy * stride;
@@ -6001,7 +6091,34 @@ public class SolarSystemSimulation extends JPanel
                     // --- Sphere: coverage (anti-aliased limb), lit texture, ring shadow ---
                     int sColor = 0, sCov = 0; double zS = 0;
                     double r2 = x * x + y * y;
-                    if (r2 < outer) {
+                    if (air != null && r2 < outer) {
+                        // Through the air: the deck's share of the pixel per channel (coverage
+                        // times the air's transmittance), the pixel's opacity and the air's light.
+                        double b = Math.sqrt(r2), nx = x, ny = y, nz = b < 1 ? Math.sqrt(1.0 - r2) : 0;
+                        air.air(b, nz, x * lsx + y * lsy, Math.abs(x * lsy - y * lsx), gr, sky);
+                        if (b > 1) { nx /= b; ny /= b; }
+                        // The rings' shadow falls on the gas over the deck as on the deck itself.
+                        double shade = ringShadow ? ringShadow(nx, ny, nz, lx, ly, lz, pX, pY, pZ, lDotPole, lut, ringScale, sunThrough) : 1;
+                        double R = sky[0] * shade, G = sky[1] * shade, B = sky[2] * shade;
+                        if (gr[0] > 0 || gr[1] > 0 || gr[2] > 0) {
+                            double lat = SphereRaster.asin(nx * pX + ny * pY + nz * pZ);
+                            double lon = SphereRaster.atan2(nx * bX + ny * bY + nz * bZ, nx * aX + ny * aY + nz * aZ);
+                            double u = 0.5 + (lon - spin) * INV_2PI; u -= Math.floor(u);
+                            int rgb = SphereRaster.bilinear(tex, tw, th, u, 0.5 - lat / Math.PI);
+                            double d = nx * lx + ny * ly + nz * lz;
+                            air.surface(d, ts, es);
+                            double sun = Math.max(d, 0) * shade;
+                            R += DEC[(rgb >> 16) & 0xFF] * (sun * ts[0] + es[0] * shade) * gr[0];
+                            G += DEC[(rgb >> 8) & 0xFF] * (sun * ts[1] + es[1] * shade) * gr[1];
+                            B += DEC[rgb & 0xFF] * (sun * ts[2] + es[2] * shade) * gr[2];
+                        }
+                        if (meterOn) {
+                            double Y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+                            sumL += Y; sumL2 += Y * Y;
+                        }
+                        int argb = SphereShader.pixel(R * E, G * E, B * E, gr[3]);
+                        sCov = argb >>> 24; sColor = argb & 0xFFFFFF; zS = nz;
+                    } else if (r2 < outer) {
                         double nx = x, ny = y, nz;
                         sCov = 255;
                         if (r2 <= inner) nz = Math.sqrt(1.0 - r2);
@@ -6022,18 +6139,7 @@ public class SolarSystemSimulation extends JPanel
                                 // Lambert in linear light: Saturn's measured Minnaert k is ≈ 1.
                                 double d = nx * lx + ny * ly + nz * lz; if (d < 0) d = 0;
                                 double shade = d;
-                                if (ringShadow) {                       // ring shadow on planet
-                                    double tt = -(nx * pX + ny * pY + nz * pZ) / lDotPole;
-                                    if (tt > 0) {
-                                        double hx = nx + tt * lx, hy = ny + tt * ly, hz = nz + tt * lz;
-                                        double hr = Math.sqrt(hx * hx + hy * hy + hz * hz);
-                                        if (hr >= RING_INNER && hr <= RING_OUTER) {
-                                            int a = (lut[(int) ((hr - RING_INNER) * ringScale)] >>> 24) & 0xFF;
-                                            // Sunlight crossing the ring slab obliquely: transmitted e^(−τ/μ0).
-                                            shade *= sunThrough[a];
-                                        }
-                                    }
-                                }
+                                if (ringShadow) shade *= ringShadow(nx, ny, nz, lx, ly, lz, pX, pY, pZ, lDotPole, lut, ringScale, sunThrough);
                                 if (meterOn) {
                                     double Y = shade * lum(rgb) * sCov / 255.0;
                                     sumL += Y; sumL2 += Y * Y;
@@ -6093,6 +6199,22 @@ public class SolarSystemSimulation extends JPanel
 
         SphereRaster.blit(g2, win);
         return true;
+    }
+
+    /**
+     * The share of sunlight the rings let through to Saturn's point n (view frame, planet radii)
+     * along the Sun's direction l: e^(−τ/μ0) where that ray crosses the ring slab, else 1.
+     */
+    private static double ringShadow(double nx, double ny, double nz, double lx, double ly, double lz,
+                                     double pX, double pY, double pZ, double lDotPole,
+                                     int[] lut, double ringScale, double[] sunThrough) {
+        double tt = -(nx * pX + ny * pY + nz * pZ) / lDotPole;
+        if (tt <= 0) return 1;
+        double hx = nx + tt * lx, hy = ny + tt * ly, hz = nz + tt * lz;
+        double hr = Math.sqrt(hx * hx + hy * hy + hz * hz);
+        if (hr < RING_INNER || hr > RING_OUTER) return 1;
+        int a = (lut[(int) ((hr - RING_INNER) * ringScale)] >>> 24) & 0xFF;
+        return sunThrough[a];                    // sunlight crossing the ring slab obliquely
     }
 
     /** Linear-light fill of the rings inside Saturn's shadow: 0.04 of a display code, as before. */
@@ -6858,7 +6980,9 @@ public class SolarSystemSimulation extends JPanel
             String moonKey = MOON_NAMES[i][m].toLowerCase();
             boolean moonDrawn = false;
             if (mr > 2) {
-                String key = hasTexture(moonKey) ? moonKey : ensureFlatTexture(MOON_FLAT_RGB);
+                boolean titan = i == 5 && m == 0;   // the one moon with a thick (hazy) atmosphere
+                String key = hasTexture(moonKey) ? moonKey : ensureFlatTexture(titan ? TITAN_FLAT_RGB : MOON_FLAT_RGB);
+                Atmosphere mAtmo = showAtmosphere && shadingEnabled ? Atmosphere.forMoon(i, m) : null;
                 // Parent planet occludes the Sun -> shadow falls on the moon
                 // (a lunar eclipse when the moon crosses the planet's shadow).
                 // Occluder = the planet, at offset -rel from the moon, in the view frame,
@@ -6885,12 +7009,11 @@ public class SolarSystemSimulation extends JPanel
                 }
                 nextUmbra = umbra; nextUmbraScale = ratio;
                 boolean luna = i == EARTH_INDEX && m == 0;
-                boolean titan = i == 5 && m == 0;   // the one moon with a thick (hazy) atmosphere
                 moonDrawn = drawTexturedSphere(g2, key, mpx, mpy, mr,
                         luna ? lunaPole() : obliquityPole(MOON_OBLIQUITY_DEG),
                         luna ? lunaSpin(moonWorldX, moonWorldY, moonWorldZ) : spinAngle(MOON_ROTATION_H),
                         !shadingEnabled, mL[0], mL[1], mL[2],
-                        mOcc, mOcc != null ? 1 : 0, sunAngR, null,
+                        mOcc, mOcc != null ? 1 : 0, sunAngR, mAtmo,
                         !titan, shadingEnabled ? planetshine(i, rx, ry, rz) : null);
             }
             if (!moonDrawn) {   // sub-pixel moon: a simple dot

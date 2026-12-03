@@ -80,13 +80,35 @@ final class Atmosphere {
 
     /**
      * The atmosphere of planet {@code i} (the simulation's planet index), or null if it has none
-     * worth drawing. Saturn's is left out: its body is ray-traced with the rings on the CPU, and
-     * its gas above the cloud deck is far thinner than a pixel at any full-disc scale.
+     * worth drawing.
      */
     static synchronized Atmosphere forPlanet(int i) {
         if (i < 0 || i >= BY_PLANET.length) return null;
         if (BY_PLANET[i] == null) BY_PLANET[i] = build(i);
         return BY_PLANET[i];
+    }
+
+    private static Atmosphere titan;
+
+    /**
+     * The atmosphere of moon {@code m} of planet {@code i}, or null: only Titan (Saturn's moon 0)
+     * has one worth drawing.
+     */
+    static synchronized Atmosphere forMoon(int i, int m) {
+        if (i != 5 || m != 0) return null;
+        if (titan == null) {
+            // Titan: N₂ (1.5 bar at the surface) carrying a thick photochemical (tholin) haze, which
+            // is what is seen of the disc: its colour stands for the haze at optical depth ~1. Above
+            // that, the upper haze to ~500 km (the detached layer): scale height ~65 km and, per
+            // channel, Ångström ~2 extinction, single-scattering albedo falling into the blue and
+            // strong forward scattering (Huygens DISR, Tomasko et al. 2008), so a back-lit Titan
+            // wears a bright ring. Its optical depth above the seen level is taken as 0.5.
+            double R = 2575;
+            titan = new Atmosphere("Titan", 600 / R, true,
+                    gas(R, 45, 0.02),
+                    haze(R, 65, scale(ANGSTROM_2, 0.5), new double[]{0.95, 0.88, 0.65}, new double[]{0.65, 0.62, 0.58}));
+        }
+        return titan;
     }
 
     private static Atmosphere build(int i) {
@@ -122,6 +144,13 @@ final class Atmosphere {
             }
             case 4:     // Jupiter, Uranus, Neptune: H₂–He above the mapped cloud deck
                 return new Atmosphere("Jupiter", 200 / 69911.0, true, gas(69911, 25, 0.05));
+            case 5:
+                // Saturn: H₂–He above the haze deck the map shows (~0.2 bar). Per bar, Rayleigh
+                // optical depth scales with the column (1/(μ g): 12× Earth's, at μ = 2.3 and
+                // g = 10.4 m/s²) and the cross-section (H₂–He ≈ 0.19 of air's): τ ≈ 0.22 per bar,
+                // 0.045 above the deck. Scale height RT/(μg) ≈ 40 km at ~100 K. It is shaded by the
+                // ray tracer that draws Saturn with its rings (drawSaturn).
+                return new Atmosphere("Saturn", 320 / 58232.0, true, gas(58232, 40, 0.045));
             case 6:
                 return new Atmosphere("Uranus", 200 / 25362.0, true, gas(25362, 25, 0.05));
             case 7:

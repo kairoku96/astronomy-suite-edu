@@ -580,10 +580,13 @@ exposes the sky with the bodies, so stars come out only in dark scenes such as a
 **The Sun** (`SolarDisc`) has its real radiance, some 46 000 times a sunlit white surface.
 Limb darkening and colour come from the photosphere's temperature profile, which matches
 measured limb darkening to a few percent. Granulation is drawn at its real cell size of
-1.3 Mm, and the Sun gets the same glare as the stars. Seen small, the Sun is a blinding white
-star. Zoom in until its disc fills the middle of the view and the exposure meters on it, as
-an eye or a camera would. The planets and stars then go dark, and the disc shows its
-surface.
+1.3 Mm, and the Sun gets the same glare as the stars. The glare is light scattered in the eye or
+lens, so it lies over the whole scene: orbits and other lines near the Sun fade into it, and
+they never cross its disc. Only the part of the disc not hidden by a body in front gives glare.
+Seen small, the Sun is a blinding white star. Its true colour, a 5772 K blackbody, is white
+with a faint warm tint (sRGB 251, 241, 234). It looks yellow only from the ground, through the
+air. Zoom in until its disc fills the middle of the view and the exposure meters on it, as an
+eye or a camera would. The planets and stars then go dark, and the disc shows its surface.
 
 ## Sky from Earth
 
@@ -789,15 +792,16 @@ depth τ (from the ring map's opacity), lit at μ₀ = sin(Sun elevation) and se
 
 ## Atmospheres
 
-Earth, Venus, Mars, Jupiter, Uranus, Neptune and Pluto have a real atmosphere over their
-maps (`Atmosphere`). Sunlight is scattered once by the gas (Rayleigh) and by aerosols or haze
+Earth, Venus, Mars, Jupiter, Saturn, Uranus, Neptune, Pluto and Titan have a real atmosphere
+over their maps (`Atmosphere`). Sunlight is scattered once by the gas (Rayleigh) and by aerosols or haze
 (Henyey–Greenstein), and absorbed on the way in and out. That single model gives:
 
 - the blue haze over Earth's day side;
 - the reddened light at the terminator;
 - the thin blue limb;
 - Mars' dusty limb and soft twilight;
-- the ring of lit haze round Venus near inferior conjunction.
+- the ring of lit haze round Venus near inferior conjunction;
+- Titan's orange disc, soft terminator and blue limb haze.
 
 It is integrated in a spherical shell for each frame's lighting. The surface under it is dimmed
 by the air along the view ray and lit by the slant sunlight plus diffuse skylight. A shell
@@ -814,6 +818,9 @@ cost stays small.
 | Venus | CO₂ above the cloud tops | |
 | | Upper sulphuric-acid haze, τ = 0.2, scale height 4 km | Pioneer Venus, Venus Express |
 | Mars | Dust, τ = 0.4, absorbing in blue | Wolff et al. 2009; MSL |
+| Saturn | H₂–He above the haze deck, τ = 0.045, scale height 40 km | Rayleigh column at ~0.2 bar |
+| Titan | Disc colour: geometric albedo 0.26 / 0.20 / 0.10 | Karkoschka 1994 |
+| | Upper tholin haze, τ = 0.5, scale height 65 km, absorbing in blue | Huygens DISR (Tomasko et al. 2008) |
 
 The RGB channels stand for 645, 548 and 442 nm, the effective wavelengths of the sRGB
 channels for sunlight. Maps that are already photographs of a planet through its air (all but

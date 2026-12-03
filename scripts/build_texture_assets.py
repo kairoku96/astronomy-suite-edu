@@ -12,6 +12,8 @@ From the download dir:
   blackmarble_2016_3km.jpg  NASA Earth Observatory, Earth at Night 2016 (VIIRS day/night band).
   gebco_bath_5400.jpg       NASA Blue Marble Next Generation, GEBCO_08 ocean depth (land white).
   gebco_elev_5400.jpg       the same: land elevation, 25 m per level.
+  8k_earth_clouds.jpg       Solar System Scope (CC BY 4.0), from NASA Blue Marble clouds.
+  cloud_combined_2048.jpg   NASA Visible Earth 57747, Blue Marble clouds (the level reference).
 
 Writes (equirectangular, longitude 0 at the centre, north at the top):
   moon_diffuse.jpg   8192 x 4096   LROC colour
@@ -21,6 +23,7 @@ Writes (equirectangular, longitude 0 at the centre, north at the top):
   earth_night.jpg    8192 x 4096   city lights, the map's blue backdrop taken out
   earth_water.png    5400 x 2700   open water (1) and land (0), for the ocean glint
   earth_normal.jpg   5400 x 2700   from GEBCO land elevation
+  earth_clouds.jpg   8192 x 4096   cloud cover, levels matched to NASA's original
 
 Normal maps are tangent-space: red east, green north, blue up, each (n + 1) / 2. A slope is
 the height difference across neighbouring pixels over their true distance on the sphere,
@@ -109,6 +112,22 @@ def main(dl):
     print('wrote earth_water.png', os.path.getsize(os.path.join(TEX, 'earth_water.png')) // 1024, 'KB')
     elev = np.asarray(Image.open(p('gebco_elev_5400.jpg')).convert('L')).astype(np.float64) * 25.0
     save_normals(normal_map(elev, 6371.0e3, smooth_px=0.8), 'earth_normal.jpg')
+    clouds(dl)
+
+
+def clouds(dl):
+    p = lambda f: os.path.join(dl, f)
+    # Clouds: the 8K map is NASA's cloud composite with its highlights compressed (top 5% about
+    # 8% dark, peak 0.81). The renderer reads the linear value as cover, so the levels are mapped
+    # onto NASA's own 2K map's (same clouds, correlation 0.99) by matching quantiles at 2K.
+    cl = to_linear(np.asarray(Image.open(p('8k_earth_clouds.jpg')).convert('L')).astype(np.float64))
+    ref = to_linear(np.asarray(Image.open(p('cloud_combined_2048.jpg')).convert('RGB')).astype(np.float64)).mean(axis=2)
+    small = np.asarray(Image.fromarray(cl.astype(np.float32)).resize(ref.shape[::-1], Image.BOX)).astype(np.float64)
+    q = np.linspace(0, 100, 2049)
+    src, dst = np.percentile(small, q), np.percentile(ref, q)
+    src, keep = np.unique(src, return_index=True)
+    cl = np.interp(cl, src, dst[keep])
+    save_jpg(Image.fromarray(to_srgb(cl)).convert('RGB'), 'earth_clouds.jpg')
 
 
 if __name__ == '__main__':

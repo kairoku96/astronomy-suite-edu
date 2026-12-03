@@ -36,9 +36,22 @@ class SkyLightTest {
         float[] disc = new float[w * h * 3], point = new float[w * h * 3];
         SkyLight.discHalo(disc, w, 0, 1, 0.5, 0.5, 10, 900, 1e6, 1e6, 1e6);
         SkyLight.discHalo(point, w, 0, 1, 0.5, 0.5, 0, 900, 1e6, 1e6, 1e6);
-        assertEquals(0, disc[3 * 5], 0);                                   // nothing inside the disc
-        assertTrue(disc[3 * 11] > disc[3 * 40]);                           // brightest at the limb
+        assertTrue(disc[3 * 5] >= disc[3 * 10] && disc[3 * 10] > 0);      // it veils the disc too
+        assertTrue(disc[3 * 11] > disc[3 * 40]);                           // falling off from the limb
         assertEquals(1, disc[3 * 800] / point[3 * 800], 0.001);           // a point, far off
+    }
+
+    @Test
+    void aLargeDiscsHaloIsAHalfPlanesAtItsLimb() {
+        // A disc of radius 300 px and surface brightness 1: at the limb it gets half the halo's
+        // share of its surface brightness, deep inside all of it (the halo's light from every side).
+        int w = 700;
+        double r = 300, cx = 350.5, cy = 0.5;
+        float[] buf = new float[w * 3];
+        SkyLight.discHalo(buf, w, 0, 1, cx, cy, r, 1000, Math.PI * r * r, Math.PI * r * r, Math.PI * r * r);
+        assertEquals(SkyLight.HALO / 2, buf[3 * 50], SkyLight.HALO * 0.02);          // x = 50: the limb (pixel centre 50.5)
+        assertEquals(SkyLight.HALO, buf[3 * 350], SkyLight.HALO * 0.01);             // the centre
+        assertTrue(buf[3 * 40] < SkyLight.HALO * 0.05);                              // 10 px out: mostly gone
     }
 
     @Test

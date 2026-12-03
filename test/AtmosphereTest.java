@@ -68,6 +68,30 @@ class AtmosphereTest {
     }
 
     @Test
+    void titanAloneOfTheMoonsHasAHazeAndItRingsTheDiscWhenBackLit() {
+        assertNull(Atmosphere.forMoon(2, 0));                      // Earth's Moon
+        assertNull(Atmosphere.forMoon(5, 1));                      // Enceladus
+        Atmosphere titan = Atmosphere.forMoon(5, 0);
+        assertNotNull(titan);
+        // Back-lit (the Sun 10° from straight behind, 0.0047° across at Saturn): the haze over the
+        // sunward limb scatters forward, brightly.
+        Atmosphere.Slice s = titan.slice(Math.cos(Math.toRadians(170)), 8.2e-5, 1 / 500.0);
+        double[] near = new double[4];
+        s.inscatter(1.02, 1, near);
+        assertTrue(near[1] > 0.05, "sunward limb I/F " + near[1]);
+    }
+
+    @Test
+    void saturnHasThinGasAboveItsDeck() {
+        // Seen at full phase, the gas just above the limb glows faintly, blue (Rayleigh).
+        Atmosphere.Slice s = Atmosphere.forPlanet(5).slice(1, 8.2e-5, 1 / 500.0);
+        double[] limb = new double[4];
+        s.inscatter(1.001, 1, limb);
+        assertTrue(limb[1] > 0 && limb[1] < 0.5, "limb I/F " + limb[1]);
+        assertTrue(limb[2] > limb[0], "blue over red: " + limb[2] + " vs " + limb[0]);
+    }
+
+    @Test
     void aPhotographedMapShowsAsItselfStraightOn() {
         // Mars' map already shows the planet through its dust: straight overhead, at full phase,
         // surface light × view transmittance gives back the map (inscatter aside).
