@@ -41,6 +41,22 @@ abstract class LessonKit {
         host.goToUTC(d.getYear(), d.getMonthValue(), d.getDayOfMonth(), d.getHour(), d.getMinute());
     }
 
+    /**
+     * Move the clock to a sim instant over {@code seconds} of real time, speeding up and back down,
+     * so the time that passes shows on screen (a month of phases, a dusk) instead of a cut.
+     */
+    void glideTo(double simSec, double seconds) { host.glideTo(simSec, seconds); }
+
+    /**
+     * A camera goal whose yaw is a bearing from the Sun, as a script's {@code yaw sun+φ}: φ = 0
+     * looks at the subject from the Sun's side (fully lit), 90 from the side (half lit), 180 from
+     * behind. The bearing is taken at the followed body (else at the goal's centre), so the
+     * lighting on the subject, and where its terminator falls, hold on any date.
+     */
+    static double[] sunGoal(double cx, double cy, double cz, double radius, double pitch, double phi) {
+        return new double[]{cx, cy, radius, pitch, phi, cz, 1};
+    }
+
     /** A time-speed slider in {@code unit}s of sim time per real second (the bottom 2% pauses). */
     void timeSlider(LessonStudio.Controls c, String unit, double unitSec, double max) {
         c.slider("Time speed", 0, max, () -> host.timeScale() / unitSec,

@@ -105,4 +105,45 @@ class LensTest {
         // At the centre of the view there is nothing to turn.
         assertNull(SolarSystemSimulation.Lens.of(500, 400, 20, 1000, 800, f).m);
     }
+    /**
+     * A sphere far off the view axis and near the eye — the ground under a camera looking out at
+     * the horizon — through an exact lens: each pixel's own ray, cast independently from the eye
+     * through the flat screen, must hit or miss the sphere as {@link SolarSystemSimulation.Lens#local}
+     * says (inside or outside the unit disc), and the window box must hold every pixel that hits.
+     */
+    @Test
+    void anOffAxisSphereIsDrawnAlongEachPixelsOwnRay() {
+        int w = 1600, h = 1000;
+        double f = 1600;
+        Random rnd = new Random(11);
+        double[][] centres = {{1.2, 0.5, -2.5}, {-0.6, -0.9, -0.9}, {0.2, 0.1, -1.4}};   // view frame, sphere radius 1
+        for (double[] c : centres) {
+            double D = Math.sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]), d = -c[2];
+            double px = w / 2.0 + f * c[0] / d, py = h / 2.0 - f * c[1] / d;
+            double pr = f * (1 / Math.sqrt(D * D - 1)) / (d / D);                    // f·tan α / cos(off-axis)
+            SolarSystemSimulation.Lens L = SolarSystemSimulation.Lens.of(px, py, pr, w, h, f);
+            assertEquals(D, L.k, 1e-9 * D);
+            assertTrue(L.exact || L.m == null);
+            if (!L.exact) continue;
+            double[] box = L.box(1, w, h, f);
+            double[] q = new double[2];
+            int hits = 0;
+            for (int n = 0; n < 20000; n++) {
+                double X = rnd.nextDouble() * w, Y = rnd.nextDouble() * h;
+                double dx = (X - w / 2.0) / f, dy = -(Y - h / 2.0) / f, dz = -1;      // the pixel's ray
+                double dn = Math.sqrt(dx * dx + dy * dy + 1);
+                double t = (dx * c[0] + dy * c[1] + dz * c[2]) / dn;                   // closest approach
+                double miss2 = D * D - t * t;
+                boolean hit = t > 0 && miss2 < 1;
+                L.local((X - px) / pr, -(Y - py) / pr, q);
+                double r = Math.hypot(q[0], q[1]);
+                if (Math.abs(miss2 - 1) > 1e-3) assertEquals(hit, r < 1, "pixel " + X + ", " + Y);
+                if (hit) {
+                    hits++;
+                    if (box != null) assertTrue(X >= box[0] && X <= box[2] && Y >= box[1] && Y <= box[3]);
+                }
+            }
+            assertTrue(hits > 100, "the sphere is in view");
+        }
+    }
 }

@@ -23,6 +23,12 @@ final class Missions {
         final double sim;          // UTC sim seconds since J2000
         final String title, text;
         final double viewKm;
+        /**
+         * A short shot of the event (a {@link Cinematic} script without a start: its dates count
+         * from the event, so {@code date -2m} is two minutes before it), played in place as the
+         * mission reaches it; or null.
+         */
+        String shot;
         Event(double sim, String title, String text, double viewKm) {
             this.sim = sim; this.title = title; this.text = text; this.viewKm = viewKm;
         }
@@ -84,6 +90,8 @@ final class Missions {
         }
 
         void at(double sim, String title, String text, double viewKm) { events.add(new Event(sim, title, text, viewKm)); }
+        /** Give the latest event a shot (see {@link Event#shot}). */
+        void shot(String script) { events.get(events.size() - 1).shot = script; }
         void get(double getSec, String title, String text, double viewKm) { at(launch + getSec, title, text, viewKm); }
     }
 
@@ -140,9 +148,32 @@ final class Missions {
         m.craft.add(new Craft("Apollo 8", "apollo8", CSM));
         m.get(0, "Launch", "Saturn V lifts off from Kennedy Space Center, 12:51 UTC.", 0);
         m.get(get(2, 50, 37), "Translunar injection", "The S-IVB burns for 5 min 18 s and sends the first crew away from the Earth at 10.8 km/s.", 0);
+        // Back through the craft's window as the burn ends: the Earth, filling the view at first,
+        // falls away as they leave at 10.8 km/s (25 minutes in 9 seconds).
+        m.shot("""
+                at 0   target Earth from apollo8 alt 0 km fov 70 date +1m
+                at 9   date +25m
+                """);
         m.get(get(69, 8, 20.4), "Lunar orbit insertion", "Behind the Moon, out of contact, the SPS burns 4 min 7 s into a 312 × 111 km orbit.", 8000);
+        // Loss of signal, ten minutes before the burn, through the craft's window: the Earth, nearly
+        // full from here (the Moon was two days past new), sets behind the night side's limb, which
+        // only earthshine lights.
+        m.shot("""
+                at 0   target Earth from apollo8 alt 0 km fov 8 date -11m
+                at 9   date -9m
+                """);
         m.get(get(73, 35, 6.6), "Circularisation", "A 9.6 s burn trims the orbit to 112 × 110 km.", 8000);
         m.get(get(75, 47, 0), "Earthrise", "On the fourth orbit Anders photographs the Earth rising over the lunar horizon.", 8000);
+        // As in cinematics/earthrise.cine: 110 km up, through about the 250 mm lens Anders used,
+        // with the sunlit ground below and the Sun low for long shadows.
+        m.shot("""
+                sky camera
+                adapt 1.0
+                at 0   target Earth from Moon alt 110 km rise -1.2 toward sun+75 fov 14 exposure auto
+                at 4   rise 0.4  date +30s
+                at 8   rise 2    date +1m
+                at 12  rise 3.6  date +1m30s
+                """);
         m.get(get(85, 43, 0), "Christmas Eve broadcast", "Reading from Genesis on the ninth orbit, the most-watched broadcast of its time.", 8000);
         m.get(get(89, 19, 16.6), "Transearth injection", "The burn behind the Moon that brings the crew home — Lovell: “there is a Santa Claus”.", 8000);
         m.get(get(146, 46, 12.8), "Entry interface", "The command module meets the atmosphere at 11 km/s, 122 km up.", 0);

@@ -9,10 +9,11 @@ import java.util.stream.IntStream;
  * surface is r = 1), light as radiance factor I/F, where a white Lambert surface lit and seen
  * from straight overhead is 1. The single-scattering radiance factor along a view ray is
  * {@code I/F = ¼ Σ_s ∫ ω_s σ_s(r) P_s(Θ) T_sun T_view ds} (phase functions normalised to a mean
- * of 1 over the sphere), integrated numerically. The renderers draw each body as seen from far
- * away (parallel view rays), so a frame's scattering angle Θ is the same for every pixel and a
- * pixel's sky depends only on its distance b from the disc centre and its angle φ from the Sun's
- * direction on screen. {@link #slice} tabulates that 2-D function for one frame.</p>
+ * of 1 over the sphere), integrated numerically. Seen from far away the view rays are parallel,
+ * so a frame's scattering angle Θ is the same for every pixel and a pixel's sky depends only on
+ * its distance b from the disc centre and its angle φ from the Sun's direction on screen:
+ * {@link #slice} tabulates that 2-D function for one frame. From near the planet each ray has its
+ * own Θ, and {@link #fan} gives tables over the range of Θ in view to read each ray at its own.</p>
  *
  * <p>The three colour channels are three wavelengths, the effective wavelengths of the linear
  * sRGB channels for sunlight: 645, 548 and 442 nm. They are where a λ⁻⁴·⁰⁸ Rayleigh optical depth,
@@ -124,14 +125,28 @@ final class Atmosphere {
             }
             case 2: {   // Earth: the map is the surface (Blue Marble, atmospherically corrected)
                 double R = 6371;
-                return new Atmosphere("Earth", 100 / R, false,
+                Atmosphere earth = new Atmosphere("Earth", 100 / R, false,
                         gas(R, 8.0, 0.0973),                                     // Bucholtz 1995: τ(550) = 0.0973
                         // Background aerosol: global-mean optical depth ~0.12 at 550 nm, Ångström 1.3,
                         // scale height ~1.2 km, single-scattering albedo ~0.94, asymmetry ~0.7.
                         haze(R, 1.2, scale(ANGSTROM_1_3, 0.12), all(0.94), all(0.7)),
+                        // Stratospheric (Junge) aerosol: sulphuric-acid droplets, radius ~0.1–0.2 µm,
+                        // in a layer about 10–30 km up. Background optical depth ~0.002–0.005 at
+                        // 525 nm (SAGE II / GloSSAC, outside volcanic years), Ångström ~2, not
+                        // absorbing, asymmetry ~0.65. Seen straight down it is nothing beside the
+                        // gas, but along the limb its tangent path is ~50× longer, and it sits where
+                        // that path's optical depth is near 1, so it is what lights the white band
+                        // over the orange troposphere in photographs of sunrise from orbit, and it
+                        // scatters forward: the limb is brightest beside the Sun.
+                        new Species(0, 20 / R, 10 / R, scale(ANGSTROM_2, 0.003), all(1.0), all(0.65)),
                         // Ozone, 300 DU in a layer around 25 km: Chappuis-band absorption, which tints
                         // the twilight band blue.
                         new Species(0, 25 / R, 15 / R, new double[]{0.0396, 0.0262, 0.0005}, all(0), all(0)));
+                // Light through the limb is bent and clouded as in the umbra's light (UmbraLight).
+                earth.refractivity = UmbraLight.REFRACTIVITY;
+                earth.refractH = UmbraLight.H_DENSITY_KM / R;
+                earth.limbCloud = h -> UmbraLight.cloud(h * R);
+                return earth;
             }
             case 3: {   // Mars: CO₂ (610 Pa) and suspended dust
                 double R = 3390;
@@ -179,6 +194,16 @@ final class Atmosphere {
     final Species[] sp;
     /** Extinction per unit of profile column, [species][channel]: σ = k · profile(h). */
     final double[][] k;
+
+    /**
+     * Refractivity n − 1 of the gas at the surface and its scale height (radii), for light that
+     * passes through the limb ({@link #limb}); 0 where no refraction is modelled (it is only for
+     * Earth, whose bent light is also what lights the Moon in eclipse).
+     */
+    double refractivity, refractH = 1;
+    /** Share of the limb that cloud blocks at a height (radii) above the surface, or null for none. */
+    java.util.function.DoubleUnaryOperator limbCloud;
+    private Limb limb;
 
     private static final int NR = 48, NMU = 96;
     /** Profile column (radii) from (r, μ) to space, [ir][imu][species]; see {@link #column}. */
@@ -506,6 +531,136 @@ final class Atmosphere {
         return s;
     }
 
+    /** Spacing (radians) of the scattering angles a {@link Fan} is tabulated at. */
+    static final double FAN_STEP = Math.toRadians(2);
+    /** A frame whose view rays spread over less than this in Θ (radians) uses one {@link #slice}. */
+    static final double FAN_MIN_SPREAD = Math.toRadians(0.25);
+
+    /**
+     * Tables for a view whose rays are not parallel: an eye near the planet, where one pixel's
+     * ray meets the Sun at a very different angle from another's. Any straight ray from an eye
+     * outside the air sees exactly what a parallel bundle at its own scattering angle Θ would at
+     * the same impact parameter and angle from the Sun about the ray, so the sky is read from the
+     * tables at the grid angles either side of the ray's Θ and blended. The ground and surface
+     * rows don't depend on Θ and come from the first table.
+     */
+    static final class Fan {
+        final Slice[] s;
+        final int k0;
+        final double step;
+
+        Fan(Slice[] s, int k0, double step) { this.s = s; this.k0 = k0; this.step = step; }
+
+        Slice first() { return s[0]; }
+
+        /** Fractional table index of scattering angle {@code theta} (radians), clamped to the fan. */
+        double index(double theta) {
+            double u = theta / step - k0;
+            return Math.max(0, Math.min(s.length - 1, u));
+        }
+
+        /**
+         * As {@link Slice#air}, at the ray's own scattering angle {@code theta}: {@code cosPhi},
+         * {@code sinPhi} give the angle about the ray from the Sun to the ray's closest point to
+         * the centre (any positive multiple of its cosine and sine).
+         */
+        void air(double b, double mu, double cosPhi, double sinPhi, double theta, double[] ground, double[] sky, double[] tmp) {
+            double u = index(theta);
+            int i = Math.min((int) u, s.length - 1);
+            double f = u - i;
+            s[i].air(b, mu, cosPhi, sinPhi, ground, sky);
+            if (f > 0 && i + 1 < s.length) {
+                s[i + 1].air(b, mu, cosPhi, sinPhi, tmp, tmp);
+                // (tmp holds the second table's sky; its ground row is the same)
+                double g = 1 - f;
+                sky[0] = g * sky[0] + f * tmp[0]; sky[1] = g * sky[1] + f * tmp[1]; sky[2] = g * sky[2] + f * tmp[2];
+            }
+        }
+
+        /** All the tables stacked, first to last, as one texture (rows of each, then the next). */
+        float[] stacked() {
+            int n = s[0].tex.length;
+            float[] t = new float[n * s.length];
+            for (int i = 0; i < s.length; i++) System.arraycopy(s[i].tex, 0, t, i * n, n);
+            return t;
+        }
+    }
+
+    /** Fan tables built, keyed by grid index, Sun size, pixel and quality (least recently used last). */
+    private final java.util.LinkedHashMap<Key, Slice> fanTables = new java.util.LinkedHashMap<>(64, 0.75f, true);
+    private Fan lastFan;
+
+    /** Builds fan tables off the frame (see {@link #fan(double, double, double, double, Runnable)}). */
+    private static final java.util.concurrent.ExecutorService FAN_BUILD =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "atmosphere-fan");
+                t.setDaemon(true);
+                return t;
+            });
+    private java.util.concurrent.Future<?> fanJob;
+
+    /**
+     * The tables for view rays whose scattering angles span {@code thetaLo … thetaHi} (radians),
+     * on the grid of {@link #FAN_STEP}, the Sun's angular radius {@code sunAlpha}, and a pixel
+     * {@code pixel} radii wide at the limb (rounded as {@link #slice} does), all built now.
+     */
+    Fan fan(double thetaLo, double thetaHi, double sunAlpha, double pixel) {
+        return fan(thetaLo, thetaHi, sunAlpha, pixel, null);
+    }
+
+    /**
+     * As {@link #fan(double, double, double, double)}, for a live view when {@code ready} is not
+     * null. A view that has just come near a planet, or zoomed by a step, can need thirty tables
+     * at once (a few hundred milliseconds), so when more than two are missing they are built in
+     * the background and {@code ready} runs once they are in. Until then this returns the tables
+     * the last view used (null if none: the caller then uses one table), as a map sharpens a
+     * moment after a close-up arrives. Head-less renders pass null and wait, so their frames
+     * don't depend on timing.
+     */
+    synchronized Fan fan(double thetaLo, double thetaHi, double sunAlpha, double pixel, Runnable ready) {
+        double pq = Math.pow(2, Math.rint(8 * Math.log(pixel) / Math.log(2)) / 8);
+        double aq = Math.exp(Math.rint(Math.log(sunAlpha) / 0.01) * 0.01);
+        int quality = pq > 1 / 64.0 ? 0 : pq > 1 / 400.0 ? 1 : 2;
+        int k0 = (int) Math.floor(Math.max(0, thetaLo) / FAN_STEP);
+        int k1 = (int) Math.ceil(Math.min(Math.PI, thetaHi) / FAN_STEP);
+        if (k1 <= k0) k1 = k0 + 1;
+        Fan f = lastFan;
+        if (f != null && f.k0 == k0 && f.s.length == k1 - k0 + 1 && f.s[0].sunAlpha == aq && f.s[0].pixel == pq
+                && f.s[0].quality == quality) return f;
+        Slice[] s = new Slice[k1 - k0 + 1];
+        java.util.List<Key> missing = new java.util.ArrayList<>();
+        for (int k = k0; k <= k1; k++) {
+            Key key = new Key(-Math.cos(k * FAN_STEP), aq, pq, quality);
+            s[k - k0] = fanTables.get(key);
+            if (s[k - k0] == null) missing.add(key);
+        }
+        if (ready != null && missing.size() > 2) {
+            if (fanJob == null || fanJob.isDone())
+                fanJob = FAN_BUILD.submit(() -> {
+                    for (Key key : missing) {
+                        Slice t = build(key.lz(), key.sunAlpha(), key.pixel(), key.quality());
+                        synchronized (this) { keepFanTable(key, t); }
+                    }
+                    ready.run();
+                });
+            return lastFan;
+        }
+        for (int k = k0; k <= k1; k++)
+            if (s[k - k0] == null) {
+                Key key = new Key(-Math.cos(k * FAN_STEP), aq, pq, quality);
+                s[k - k0] = build(key.lz(), aq, pq, quality);
+                keepFanTable(key, s[k - k0]);
+            }
+        lastFan = new Fan(s, k0, FAN_STEP);
+        return lastFan;
+    }
+
+    /** Keep a built fan table, dropping the least recently used beyond 160. */
+    private void keepFanTable(Key key, Slice t) {
+        fanTables.put(key, t);
+        while (fanTables.size() > 160) fanTables.remove(fanTables.keySet().iterator().next());
+    }
+
     /** The grid table at Θ = k·step, built if it is not among the last few. */
     private Slice node(long k, double step, double aq, double pq, int quality) {
         double lz = -Math.cos(k * step);
@@ -811,6 +966,80 @@ final class Atmosphere {
             }
             out[c] = vis * Math.exp(-od);
             out[3 + c] = vis * Math.max(0, mu0) * diffuse;
+        }
+    }
+
+    // --- light through the limb -----------------------------------------------------------------
+
+    /** {@link Limb} for this atmosphere (built once). */
+    synchronized Limb limb() {
+        if (limb == null) limb = new Limb(this);
+        return limb;
+    }
+
+    /**
+     * What happens to a ray from far away that passes the planet through its air, by its impact
+     * parameter b (radii): the transmittance of its whole path through the air (RGB, clouds
+     * included) and the angle it is bent by (radians, toward the planet). This is how the Sun
+     * looks behind the limb: each eye ray of impact b sees the Sun's disc where its bent
+     * continuation points, dimmed and reddened by its path.
+     *
+     * <p>Bending follows the gas's refractivity: a ray whose lowest point is h above the surface
+     * is turned by (n−1)·√(2π r / H)·e^(−h/H) (for Earth, 1.1° at the surface: more than the Sun's
+     * diameter, so the Sun's image behind the limb is squashed into the lowest few tens of km of
+     * air, the flattened Sun seen setting from orbit). Its impact parameter is r·n(r) at the
+     * lowest point (Bouguer's invariant), so a ray with b under n(0) meets the ground. Its
+     * transmittance is that of the whole tangent path at that height, times the share of the
+     * limb free of cloud there.
+     */
+    static final class Limb {
+        /** Table size: b from the grazing ray to the top of the air. */
+        static final int N = 128;
+        /** The lowest impact parameter that clears the ground, and the top of the air (radii). */
+        final double b0, b1;
+        /** N rows of {T red, T green, T blue, bend (radians)} at b0 + (b1 − b0)·i/(N − 1). */
+        final float[] t = new float[N * 4];
+
+        Limb(Atmosphere a) {
+            double top = a.top, H = a.refractH, n0 = a.refractivity;
+            // Heights of the lowest point, fine at the bottom, and the impact parameter of each.
+            final int M = 2048;
+            double[] h = new double[M], b = new double[M];
+            for (int i = 0; i < M; i++) {
+                double u = i / (double) (M - 1);
+                h[i] = top * u * u;
+                b[i] = (1 + h[i]) * (1 + n0 * Math.exp(-h[i] / H));
+            }
+            b0 = b[0]; b1 = 1 + top;
+            double[] cs = new double[a.sp.length];
+            for (int i = 0; i < N; i++) {
+                double bi = b0 + (b1 - b0) * i / (N - 1);
+                // The lowest point of that ray: b(h) rises with h (checked: n's fall is slow
+                // beside r's rise for any real air), so bisect the table.
+                int lo = 0, hi = M - 1;
+                while (hi - lo > 1) { int mid = (lo + hi) >>> 1; if (b[mid] <= bi) lo = mid; else hi = mid; }
+                double f = b[hi] > b[lo] ? Math.max(0, Math.min(1, (bi - b[lo]) / (b[hi] - b[lo]))) : 0;
+                double hh = h[lo] + f * (h[hi] - h[lo]);
+                double clear = a.limbCloud != null ? 1 - a.limbCloud.applyAsDouble(hh) : 1;
+                a.rayColumn(1 + hh, 0, cs);                 // the lowest point to space: half the path
+                for (int c = 0; c < 3; c++) {
+                    double od = 0;
+                    for (int s = 0; s < cs.length; s++) od += a.k[s][c] * 2 * cs[s];
+                    t[4 * i + c] = (float) (clear * Math.exp(-od));
+                }
+                t[4 * i + 3] = (float) (n0 * Math.sqrt(2 * Math.PI * (1 + hh) / H) * Math.exp(-hh / H));
+            }
+        }
+
+        /** {T rgb, bend} for impact parameter {@code b} (b0 ≤ b; beyond b1, {1, 1, 1, 0}). */
+        void at(double b, double[] o) {
+            if (b >= b1) { o[0] = o[1] = o[2] = 1; o[3] = 0; return; }
+            double x = Math.max(0, (b - b0) / (b1 - b0)) * (N - 1);
+            int i = Math.min(N - 2, (int) x);
+            double f = x - i, g = 1 - f;
+            int j = 4 * i;
+            o[0] = g * t[j] + f * t[j + 4]; o[1] = g * t[j + 1] + f * t[j + 5];
+            o[2] = g * t[j + 2] + f * t[j + 6]; o[3] = g * t[j + 3] + f * t[j + 7];
         }
     }
 }

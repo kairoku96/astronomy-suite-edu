@@ -30,6 +30,13 @@ final class MoonLesson extends LessonKit {
     LessonStudio.Step phasesStep, faceStep;
     double[] newMoonT, newMoonLat;  // every new moon of 2026 and the Moon's ecliptic latitude at each
     double[] camGoal = {0, 0, 5.2e8, 25, 0};
+    /** The earthshine step's exposure (stops over the view's own). */
+    double shineEv = 6;
+    /** The total lunar eclipse of 2026 March 3 (NASA/Espenak): umbra entered, totality, greatest, umbra left (UTC). */
+    static final int[] ECL_U1 = {2026, 3, 3, 9, 50}, ECL_U2 = {2026, 3, 3, 11, 4}, ECL_MAX = {2026, 3, 3, 11, 33},
+            ECL_U3 = {2026, 3, 3, 12, 3}, ECL_U4 = {2026, 3, 3, 13, 17};
+    /** Earth's mean radius and geometric albedo (the light a full Earth returns, relative to a white Lambert disc). */
+    static final double R_EARTH = 6.371e6, EARTH_GEOM_ALBEDO = 0.367;
 
     // ------------------------------------------------------------------ geometry
 
@@ -129,13 +136,79 @@ final class MoonLesson extends LessonKit {
         r.label(add(e, scaleV(sunDir, 600)), "sunlight", SUN_C, 12.5f, 0, -16);
     }
 
-    void frameEarth(double pitch) { camGoal = new double[]{0, 0, 5.4e8, pitch, 0}; }
+    /**
+     * From above the Earth, the Sun always on the same side of the picture (a bearing of 15° from
+     * the Sun: as yaw 0 shows it in October), so a phase is always in the same place on screen.
+     */
+    void frameEarth(double pitch) { camGoal = sunGoal(0, 0, 0, 5.4e8, pitch, -15); }
 
-    /** Side-on to the Sun line, so the Moon's tilt above and below it shows. */
-    void frameSide() {
-        double[] u = norm(scaleV(earth(host.simTime()), -1));
-        double[] half = scaleV(moonRel(host.simTime()), 0.5);                        // centred between the Earth and the Moon
-        camGoal = new double[]{half[0], half[1], 2.9e8, 88, Math.toDegrees(Math.atan2(u[0], u[1])) + 90, half[2]};
+    /** Side-on to the Sun line (the Sun to the left), so the Moon's tilt above and below it shows; as the Moon will be at {@code t}. */
+    void frameSide(double t) {
+        double[] half = scaleV(moonRel(t), 0.5);                                     // centred between the Earth and the Moon
+        camGoal = sunGoal(half[0], half[1], half[2], 2.9e8, 88, -90);
+    }
+
+    /** Glide the clock to a new moon: a month of phases goes by in about 6 seconds, longer gaps a little longer. */
+    void glideToNewMoon(int k) {
+        double t = newMoonNear(secondsOf(NEW_MOON_DATES[k][0], NEW_MOON_DATES[k][1], NEW_MOON_DATES[k][2]));
+        double months = Math.abs(t - host.simTime()) / SYNODIC;
+        frameSide(t);
+        glideTo(t, Math.min(11, 3 + 3 * Math.sqrt(months)));
+    }
+
+    // ------------------------------------------------------------------ light on the Moon
+
+    static double secondsOf(int[] utc) {
+        return java.time.Duration.between(LocalDateTime.of(2000, 1, 1, 12, 0),
+                LocalDateTime.of(utc[0], utc[1], utc[2], utc[3], utc[4])).getSeconds();
+    }
+
+    /** The share of a disc of angular radius a hidden by a disc of radius b whose centre is d away (all radians). */
+    static double hidden(double a, double b, double d) {
+        if (d >= a + b) return 0;
+        if (d <= Math.abs(b - a)) return b >= a ? 1 : sq(b / a);
+        double a2 = a * a, b2 = b * b;
+        double x = Math.acos(clamp((d * d + a2 - b2) / (2 * d * a), -1, 1)), y = Math.acos(clamp((d * d + b2 - a2) / (2 * d * b), -1, 1));
+        double area = a2 * (x - Math.sin(2 * x) / 2) + b2 * (y - Math.sin(2 * y) / 2);
+        return area / (Math.PI * a2);
+    }
+
+    /**
+     * Sunlight at the Moon's centre as a share of full sunlight: the part of the Sun's disc seen
+     * past the Earth (and the lowest 60 km of its air), plus the light the air bends into the
+     * shadow ({@link UmbraLight}, reddened; its luminance).
+     */
+    double sunlightOnMoon(double t) {
+        double[] e = earth(t), rel = moonRel(t), m = add(e, rel);
+        double aSun = Math.asin(R_SUN / len(m));
+        double[] toE = sub(e, m);
+        double aE = Math.asin(Math.min(1, (R_EARTH + UmbraLight.H_TOP_KM * 1e3) / len(toE)));
+        double seen = 1 - hidden(aSun, aE, Math.toRadians(sep(scaleV(m, -1), toE)));
+        double[] ax = norm(e);
+        double along = dot(rel, ax);
+        if (along <= 0) return seen;
+        double off = len(sub(rel, scaleV(ax, along)));
+        double[] rgb = new double[3];
+        UmbraLight.earth(along / 1e3, aSun).at(off / (UmbraLight.R_KM * 1e3), rgb);
+        return seen + 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    }
+
+    /** "1 / 120,000" or "62%": a share of sunlight, readably. */
+    static String share(double f) {
+        if (f >= 0.01) return String.format("%.0f%%", 100 * f);
+        double n = 1 / f, p = Math.pow(10, Math.floor(Math.log10(n)) - 1);
+        return String.format("1 / %,.0f", Math.round(n / p) * p);
+    }
+
+    /**
+     * Earthshine at the Moon as a share of sunlight: the Earth's disc, of geometric albedo p and
+     * angular radius R/d, at phase angle α (Sun–Earth–Moon), lights it with p (R/d)² Φ(α),
+     * Φ Lambert's phase law, (sin α + (π − α) cos α) / π.
+     */
+    double earthshine(double t) {
+        double a = Math.toRadians(elongation(t)), d = len(moonRel(t));
+        double phi = (Math.sin(a) + (Math.PI - a) * Math.cos(a)) / Math.PI;
+        return EARTH_GEOM_ALBEDO * sq(R_EARTH / d) * phi;
     }
 
     void drawOrbit(LessonStudio.R3 r, double[] ek) {
@@ -167,6 +240,13 @@ final class MoonLesson extends LessonKit {
                 .watch(this::moonK)
                 .unit(KMU)
                 .cam("Moon", () -> camGoal)
+                // Round the Moon from the Sun's side to the far side: full, half, then new, as the
+                // narration explains; the step then looks from the Earth, where tonight it is new.
+                .intro("""
+                        at 0    target Moon span 4.5 R yaw sun+0 pitch 84
+                        at 4    yaw sun+90 span 4 R
+                        at 8    yaw sun+180 span 3.6 R pitch 86
+                        """)
                 .enter(() -> {
                     host.showOnly(null, "Earth"); host.setOrbits(false, true); host.setTime(DAY);
                     host.goToUTC(2026, 10, 10, 12, 0);                    // a new moon: watch a whole month of phases
@@ -205,6 +285,46 @@ final class MoonLesson extends LessonKit {
                     hud.row("angle Sun–Earth–Moon", String.format("%.0f°", el));
                     hud.row("days since new moon", String.format("about %.0f", ah / 360 * 29.53));
                     hud.formula("phase = how much of the lit half faces us");
+                }));
+
+        s.add(step("Earthshine: the dark part isn't black", """
+                Look at a thin crescent Moon in a dark sky and you can often make out the rest of
+                its disc, glowing a faint grey: {k:earthshine}. Sunlight bounces off the Earth,
+                lights the Moon's night side, and comes back to us. Seen from the Moon at new moon
+                the Earth is nearly full and almost four times as wide as the Moon looks to us, so
+                it lights the lunar night far more than our full Moon lights ours.
+
+                Still, earthshine is only about **1/10,000** of sunlight on the Moon. To show it,
+                this view is exposed **6 stops** brighter than usual: 2⁶ = 64 times the light. The
+                sunlit crescent then gets 64 times too much and burns out to plain white. That is
+                why every photograph of earthshine shows a blown-out crescent, and why your eye,
+                which adapts to the dark part, sees the crescent glaring white beside it: "the old
+                Moon in the new Moon's arms", as an old ballad has it.
+
+                > Turn the exposure down to 0 and the night side disappears; up to 10 and even the
+                rough maria show in earthshine.
+                """)
+                .watch(this::moonK)
+                .unit(KMU)
+                .cam("Moon", () -> camGoal)
+                .exposure(() -> shineEv)
+                .enter(() -> {
+                    host.showOnly(null, "Earth"); host.setOrbits(false, true); host.setTime(0);
+                    jumpTo(newMoonNear(secondsOf(2026, 10, 10)) + 2.6 * DAY);   // a waxing crescent, three days old
+                    frameFromEarth();
+                })
+                .controls(c -> c.slider("Exposure", 0, 10, () -> shineEv, x -> shineEv = x,
+                        x -> String.format("+%.1f stops (%,.0f× the light)", x, Math.pow(2, x))))
+                .scene((r, hud, t) -> {
+                    double now = host.simTime(), el = elongation(now), lit = (1 - Math.cos(Math.toRadians(el))) / 2;
+                    double shine = earthshine(now);
+                    hud.title("Earthshine", ACCENT);
+                    hud.row("date", host.dateString());
+                    hud.row("Moon's face lit by the Sun", String.format("%.0f%%", 100 * lit));
+                    hud.row("Earth's face lit, seen from the Moon", String.format("%.0f%%", 100 * (1 - lit)), ACCENT);
+                    hud.row("earthshine on the Moon", share(shine) + " of sunlight", ACCENT);
+                    hud.row("exposure", signed("%+.1f stops", host.exposureEv()));
+                    hud.formula("earthshine ≈ albedo(Earth) × (R(Earth) / d)² × phase ≈ 1/10,000 of sunlight");
                 }));
 
         s.add(faceStep = step("The same face, always", """
@@ -286,12 +406,11 @@ final class MoonLesson extends LessonKit {
                     host.showOnly(null, "Earth"); host.setOrbits(false, true); host.setTime(0);
                     findNewMoons();
                     jumpTo(newMoonNear(secondsOf(NEW_MOON_DATES[pick][0], NEW_MOON_DATES[pick][1], NEW_MOON_DATES[pick][2])));
-                    sampleOrbit(); frameSide();
+                    sampleOrbit(); frameSide(host.simTime());
                 })
                 .controls(c -> c.choices("New moon", NEW_MOONS, () -> pick, k -> {
                     pick = k;
-                    jumpTo(newMoonNear(secondsOf(NEW_MOON_DATES[k][0], NEW_MOON_DATES[k][1], NEW_MOON_DATES[k][2])));
-                    sampleOrbit(); frameSide();
+                    glideToNewMoon(k);                                    // the months between go by on screen
                 }))
                 .scene((r, hud, t) -> {
                     double now = host.simTime();
@@ -323,6 +442,56 @@ final class MoonLesson extends LessonKit {
                             if (ecl) g.drawString("eclipse", b.x + 140, y);
                         }
                     });
+                }));
+
+        s.add(step("The Moon in Earth's shadow", """
+                On **March 3, 2026** the full Moon passes through the middle of Earth's shadow: a
+                total lunar eclipse, seen from the Pacific side of the world. As the shadow creeps
+                across, this view adapts as your eye or a camera on automatic would, opening up to
+                keep the Moon in sight.
+
+                Inside the dark core of the shadow, the {k:umbra}, no sunlight reaches the Moon
+                directly. What does reach it has skimmed the edge of the Earth through its
+                atmosphere: the light of every sunrise and sunset on Earth at once. The air bends it
+                into the shadow and scatters the blue out of it on the way, so the eclipsed Moon
+                turns red.
+
+                That light is feeble. At mid-eclipse the middle of the Moon gets about
+                **1/13,000** of full sunlight, so the exposure rises by about 13 stops
+                (2¹³ = 8,192) to show it; a deeper eclipse, or one seen through a cloudier or
+                dustier atmosphere, can be ten or a hundred times darker still. To an eye that
+                didn't adapt, the Moon would all but vanish.
+
+                > Time runs at 3 minutes per second. "Go to mid-eclipse" lets the clock run there;
+                watch the exposure readout climb as the shadow covers the Moon.
+                """)
+                .watch(this::moonK)
+                .unit(KMU)
+                .cam("Moon", () -> camGoal)
+                .autoExposure(0)
+                .enter(() -> {
+                    host.showOnly(null, "Earth"); host.setOrbits(false, true); host.setTime(180);
+                    host.goToUTC(2026, 3, 3, 9, 30);
+                    frameFromEarth();
+                })
+                .live(this::frameFromEarth)
+                .controls(c -> {
+                    timeSlider(c, "min", 60, 10);
+                    c.button("Go to mid-eclipse (11:33 UTC)", () -> glideTo(secondsOf(ECL_MAX), 5));
+                    c.button("Back to the start (09:30 UTC)", () -> glideTo(secondsOf(new int[]{2026, 3, 3, 9, 30}), 4));
+                })
+                .scene((r, hud, t) -> {
+                    double now = host.simTime(), f = sunlightOnMoon(now);
+                    String stage = now < secondsOf(ECL_U1) ? "before: in the faint outer shadow"
+                            : now < secondsOf(ECL_U2) ? "partial: the umbra moving across"
+                            : now < secondsOf(ECL_U3) ? "total: all of it in the umbra"
+                            : now < secondsOf(ECL_U4) ? "partial: the umbra moving off" : "after";
+                    hud.title("Total lunar eclipse, 2026 March 3", PERI_C);
+                    hud.row("time", host.dateString());
+                    hud.row("stage", stage, now >= secondsOf(ECL_U2) && now < secondsOf(ECL_U3) ? PERI_C : INK);
+                    hud.row("sunlight on the Moon's centre", share(f), PERI_C);
+                    hud.row("exposure (the eye opening up)", signed("%+.1f stops", host.exposureEv()));
+                    hud.formula("+1 stop = 2× the light;   +13 stops ≈ 8,000×");
                 }));
 
         s.add(step("Check: a first-quarter Moon", """

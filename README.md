@@ -593,7 +593,14 @@ Limb darkening and colour come from the photosphere's temperature profile, which
 measured limb darkening to a few percent. Granulation is drawn at its real cell size of
 1.3 Mm, and the Sun gets the same glare as the stars. The glare is light scattered in the eye or
 lens, so it lies over the whole scene: orbits and other lines near the Sun fade into it, and
-they never cross its disc. Only the part of the disc not hidden by a body in front gives glare.
+they never cross its disc. Only the light that gets past the bodies in front gives glare
+(`SunSight`). With a body in front, the Sun's disc is traced as a grid of rays from the eye:
+rays the solid body stops give nothing, and rays that graze its air are bent, dimmed and
+reddened. Each ray that gets through spreads the same halo as a star, from where it is seen,
+so the glare is the halo convolved with the Sun as it is actually seen. It is round the light
+that gets through, and like any glare it lies over the body as much as beside it; it is never
+cut to the body's outline. As the Sun sinks behind the limb, the glare shrinks and reddens with
+the sliver that is left, and it goes out when the last bent ray is stopped.
 Seen small, the Sun is a blinding white star. Its true colour, a 5772 K blackbody, is white
 with a faint warm tint (sRGB 251, 241, 234). It looks yellow only from the ground, through the
 air. Zoom in until its disc fills the middle of the view and the exposure meters on it, as an
@@ -821,6 +828,33 @@ planet moves along its orbit, the scattered light is blended between tables buil
 grid of scattering angles, with the next one built ahead in the background, so the per-frame
 cost stays small.
 
+Those tables assume the view's rays are parallel, which holds for an eye far from the planet.
+From close in (low orbit, or a few radii out) each pixel's ray meets the sunlight at its own
+angle, as much as 30° apart across the view. The air is then read ray by ray: any straight
+ray from an eye outside the air sees what a parallel view at that ray's own scattering angle
+would. That angle and the Sun's bearing about the ray pick the place in tables built on a 2°
+grid. So the horizon seen from orbit is a thin bright band over daylit ground, not twilight.
+A view that has just come in close can need thirty such tables at once (about half a
+second). The live view builds them in the background and keeps the last view's tables until
+they are ready; head-less renders wait for them.
+From inside a planet's shadow the air in front of its disc is dark: Venus from six radii at
+172° phase shows a ring of lit haze and no crescent.
+
+Moons beyond a planet's centre are drawn before the planet, so its air veils one that passes
+behind the limb. The veil dims the moon equally in all colours: it does not redden the light
+coming through the air, as real air would.
+
+**The Sun behind the limb** is seen through the air as it really is (`Atmosphere.Limb`,
+`SphereShader.SunBehind`, both renderers). Each eye ray through the air is bent toward the
+planet and dimmed along its whole path. For Earth the bending is 1.1° at the surface, more than
+the Sun's width, from the same refractivity that lights the Moon in eclipse. Clouds block part of
+the lowest 12 km. A pixel of air with the Sun's disc straight behind it hides the Sun sphere
+drawn there. It then shows the Sun as its own bent rays see it, integrated over the pixel in
+steps of about 1.6 km. As the Sun sets behind Earth seen from orbit, it is cut by the solid
+limb, then squashed into a thin, flattened band in the lowest air, which turns orange and red
+and fades out. This is the flattened Sun of sunsets photographed from the ISS. The other planets'
+air dims and reddens the Sun the same way but is not bent: their refraction is not modelled.
+
 | Body | Constituents | Source of the values |
 |---|---|---|
 | Earth | Air, τ(550 nm) = 0.097 | Bucholtz 1995 |
@@ -837,7 +871,46 @@ The RGB channels stand for 645, 548 and 442 nm, the effective wavelengths of the
 channels for sunlight. Maps that are already photographs of a planet through its air (all but
 Earth's) are corrected so that the disc centre at full phase still shows the map.
 **`AtmosphereTest`** checks the result against the closed-form thin-layer formula, against
-Beer–Lambert transmittance and against energy conservation.
+Beer–Lambert transmittance and against energy conservation. It also checks that per-ray tables
+match the one table at their own angle and that a distant eye's rays see the parallel table.
+It checks that an eye in the shadow sees no sunlit air in front of the disc. It also checks
+Earth's limb rays (their bending, the grazing ray's impact parameter and their reddening), and
+the Sun behind the limb. Seen above the air, the Sun keeps its own brightness. Behind the
+solid limb but within the bending, it is lifted into view, red below and white above. Deeper
+behind, it is hidden. **`SunSightTest`** checks the same past a body's cone: half the light
+when the body's edge crosses the Sun's centre, and a Sun just behind Earth's solid limb bent
+into view, red and lifted above it. It checks that the glare of the traced rays matches the
+whole disc's halo with nothing in front and the sum of every ray's halo, that a half-hidden
+Sun's glare is as bright over the body as beside it at the same distance, and that a hidden
+Sun gives none.
+
+## Brightness
+
+Each body is lit by the sunlight where it is, (1 AU / r)² of the sunlight at Earth, so Jupiter
+gets 1/27 of it and Neptune 1/900. Each map is drawn so that its full disc has the body's
+measured geometric albedo. Planets use NASA's fact sheets; moons use JPL's satellite
+parameters. The maps are pictures stretched for display and keep only their colour and
+contrast: Neptune's map is five times too dark, and the Moon's nearly three times too bright.
+A map of mean reflectance A gives a full disc of albedo ⅔A under Lambert's law, or A under
+lunar-Lambert's. **`LinearLightTest`** checks both factors. Earth is built from measured layers
+(surface, clouds, air) and is left as it is. Saturn's rings take the globe's factor: their
+brightness is still set relative to the globe's map, not from their measured reflectance.
+
+The interactive view adapts to what it shows, as an eye does. Its exposure is divided by the
+light the bodies on screen return, averaged by how much of the screen each covers. A view of
+one planet then looks as its map would at 1 AU. Bodies in the same view keep their true
+brightness ratio: Mars beside Jupiter at their conjunction of April 2000 is 3.2 magnitudes
+fainter, against 3.5 measured. Most of the difference is Mars' opposition surge, which
+Lambert's law leaves out. Planets enlarged into symbols for a lesson are lit as at 1 AU and
+drawn as their maps. Scripts keep their own exposure.
+
+Airless, dusty bodies (the Moon, Mercury and the airless moons) also follow the Moon's measured
+phase curve, 0.026 g + 4·10⁻⁹ g⁴ magnitudes at phase angle g in degrees. The lunar-Lambert law
+sets how light falls across the disc, but on its own it makes a quarter Moon 0.24 as bright as
+the full Moon. The real Moon is 0.09 as bright, because its rough surface hides more of itself
+in shadow as the phase opens. The difference is applied to the sunlight such a body reflects,
+and to the light its planet shines on it at that light's own phase. Full phase is unchanged:
+the albedos above are measured there. **`LinearLightTest`** checks the curve at 30° to 120°.
 
 ## Cinematics
 
@@ -870,6 +943,20 @@ Each key sets these fields; any it leaves out keep the previous key's value:
   180 is back-lit.
 - **`date`**: the clock, as a UTC date or relative to `start` (`+1h45m`).
 - **`exposure`**: a fixed number of stops, or `auto`.
+- **`fov`** (degrees, the frame's height) or **`lens`** (mm, on a 24 mm-tall frame): the
+  lens. The span is held while the lens changes, so the eye moves to keep the framing. That
+  is a true dolly zoom: up close the near side of a body looms, far off it flattens.
+- **`roll`**: banks the picture about the view axis, in degrees.
+
+A key can instead put the eye above another body: **`from <body> alt <height>`** (`km`, `AU` or
+that body's radii `R`). Without more, the eye is over the point facing the target, so that body
+is behind the camera. **`rise <deg>`** moves the eye round until the target stands that high
+over the body's visible horizon, the horizon's dip at that height included. **`toward sun`**
+moves the eye over the body's sunlit side and rolls the picture to keep the horizon level along
+the bottom. **`toward sun+<deg>`** turns that side about the line to the target, lowering the
+Sun toward the terminator for long shadows. **`toward <deg>`** turns it from the view's own
+"down". A key with `span`, `yaw` or `pitch` leaves the body, and the camera eases between the
+two kinds of key as between any keys.
 
 Between keys every channel follows a monotone cubic. The motion is smooth and never
 overshoots a key. The camera eases in and out at the ends, and the clock keeps a steady rate.
@@ -877,16 +964,53 @@ overshoots a key. The camera eases in and out at the ends, and the clock keeps a
 **Exposure.** The bodies' linear light is scaled by 2^EV before the display curve, as a
 camera's exposure would. `auto` meters the bodies' light before exposure, as the
 luminance-weighted mean Σ L² / Σ L. That tracks the lit part of the scene, not how much of the
-frame is dark. The meter adapts like an eye with the `adapt` time constant. A fully lit planet
-of ordinary albedo meters at about 0 EV. A totally eclipsed Moon meters at about +13 EV, which
-is what makes its red light visible.
+frame is dark. The meter adapts like an eye with the `adapt` time constant, in the shot's
+time, for what the camera's moves change. Light that changes because the clock runs is
+followed in the scene's own time, within about a second, as the camera filming it would. An
+eclipse played as hours in seconds keeps its exposure on the meter instead of trailing it by
+real minutes. A fully lit planet of ordinary albedo meters at about 0 EV. A totally eclipsed
+Moon meters at about +13 EV, which is what makes its red light visible. The exposure is never
+let past the one that keeps the highlights off white. The meter also reads Σ L³, so
+Σ L³ / Σ L² is the light where the scene is brightest, and it is held at 0.6, on the display
+curve's shoulder. This applies at once, not adapted. When sunlight comes back onto the
+eclipsed Moon, the first sliver is ten thousand times brighter than the red disc. The camera
+stops down for it in that frame, so the Moon never burns out white. Bodies are lit by the true sunlight at their distance,
+and the meter sees the real light (see [Brightness](#brightness)). With `sky camera`, a body
+too small to show a disc is drawn as a point with the stars' spread, carrying the light its
+disc would have.
 
-Two scripts come with the app:
+Scripts that come with the app:
 - `cinematics/earth-to-moon.cine`: Earth's day side, then a pan to the Moon.
 - `cinematics/lunar-eclipse.cine`: the total lunar eclipse of 7 September 2025.
+- `cinematics/earthrise.cine`: Earth rising over the lunar horizon from 110 km, through a
+  long lens, with a low Sun.
+- `cinematics/saturn-dolly-zoom.cine`: Saturn held the same size while the lens narrows from
+  60° to 3°.
+- `cinematics/orbital-moonrise.cine`: a waxing gibbous Moon rising out of the thin band of
+  Earth's air, seen from 400 km.
+
+**Cinema menu.** The app plays scripts live: **Play a script…** opens one, and the picture is
+letterboxed to the script's frame. Space pauses, ←/→ step a second (Shift: a frame), `,`/`.`
+step a frame, Home/End jump to the ends, and the timeline under the picture scrubs. N or PgDn
+goes to the next shot and PgUp to the one before. L loops, H hides the player, R renders the
+shot in the background (a separate process, its progress shown in the player), and Esc leaves,
+putting the view back as it was.
+**Record the view as a key** (F7) adds the view on screen as a key: the body it is centred on,
+its framing, the bearing from that body's Sun direction, the tilt, the date, the exposure and
+the lens. Each key comes 5 s after the last. **Play the recorded shot** (F8) plays them, and
+**Save…** writes them as a script to edit and render. **Tour of coming events** finds the
+eclipses, transits, oppositions, greatest elongations and close conjunctions of the next two
+years and plays up to eight of them as shots, each with a title card. The rarer kinds go first,
+and conjunctions within 15° of the Sun are left out. A conjunction is shot five stops over
+the meter, held under the highlight ceiling, so the brighter planet sits just under white
+whether it is a point or a disc. The fainter one shows in its true ratio.
 
 **`CinematicTest`** checks the script parser, that the curves never overshoot, the exposure
-meter and adaptation, and that frames are averaged in linear light.
+meter and adaptation (in the scene's time as the clock runs), the highlight ceiling, and that frames are averaged in linear light. It also checks that a lens
+change at a fixed span is a dolly zoom, that a `from` key puts the eye at its height with the
+target at its rise, that `toward sun` levels the horizon and `sun+` lowers the Sun, and that a
+recorded key plays back as the view it was taken from. **`LensTest`** checks that a sphere off
+the view's axis is drawn along each pixel's own ray.
 
 ## Data sources
 

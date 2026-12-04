@@ -97,6 +97,88 @@ final class AppWindow {
         if (s.getBool("window.maximized", false)) frame.setExtendedState(Frame.MAXIMIZED_BOTH);
     }
 
+    /**
+     * The Cinema menu: play cinematic scripts live (see {@link CinemaMode}), tour the coming
+     * events, record a shot from the view (F7 adds a key, F8 plays it) and render scripts.
+     */
+    private static JMenu cinemaMenu(JFrame frame, SolarSystemSimulation panel) {
+        JMenu m = new JMenu("Cinema");
+        javax.swing.filechooser.FileNameExtensionFilter cine =
+                new javax.swing.filechooser.FileNameExtensionFilter("Cinematic scripts (*.cine)", "cine");
+
+        JMenuItem play = new JMenuItem("Play a script…");
+        play.addActionListener(_ -> {
+            JFileChooser fc = new JFileChooser(CinemaMode.workDir("cinematics"));
+            fc.setFileFilter(cine);
+            if (fc.showOpenDialog(frame) == JFileChooser.APPROVE_OPTION) panel.playScriptFile(fc.getSelectedFile());
+        });
+        m.add(play);
+        JMenuItem tour = new JMenuItem("Tour of coming events");
+        tour.setToolTipText("Eclipses, transits, oppositions, elongations and close conjunctions in the next two years, one shot each");
+        tour.addActionListener(_ -> panel.playTour());
+        m.add(tour);
+        m.addSeparator();
+
+        JMenuItem key = new JMenuItem("Record the view as a key   (F7)");
+        key.addActionListener(_ -> panel.recordCinemaKey());
+        m.add(key);
+        JMenuItem playRec = new JMenuItem("Play the recorded shot   (F8)");
+        playRec.addActionListener(_ -> panel.playRecorded());
+        m.add(playRec);
+        JMenuItem save = new JMenuItem("Save the recorded shot…");
+        save.addActionListener(_ -> {
+            String text = panel.recordedScript();
+            if (text == null) { panel.flashNotice("Record a key or two first (F7)"); return; }
+            JFileChooser fc = new JFileChooser(CinemaMode.workDir("cinematics"));
+            fc.setFileFilter(cine);
+            fc.setSelectedFile(new java.io.File("my-shot.cine"));
+            if (fc.showSaveDialog(frame) != JFileChooser.APPROVE_OPTION) return;
+            java.io.File f = fc.getSelectedFile();
+            if (!f.getName().contains(".")) f = new java.io.File(f.getPath() + ".cine");
+            try {
+                java.nio.file.Files.writeString(f.toPath(), text);
+                panel.flashNotice("Saved " + f.getName());
+            } catch (java.io.IOException e) {
+                JOptionPane.showMessageDialog(frame, "Could not save " + f + ": " + e.getMessage());
+            }
+        });
+        m.add(save);
+        JMenuItem clear = new JMenuItem("Clear the recorded keys");
+        clear.addActionListener(_ -> panel.clearRecordedKeys());
+        m.add(clear);
+        m.addSeparator();
+
+        JMenuItem render = new JMenuItem("Render a script…");
+        render.setToolTipText("Frames (and an MP4 when ffmpeg is installed), supersampled and motion-blurred, in the background");
+        render.addActionListener(_ -> {
+            JFileChooser fc = new JFileChooser(CinemaMode.workDir("cinematics"));
+            fc.setFileFilter(cine);
+            if (fc.showOpenDialog(frame) != JFileChooser.APPROVE_OPTION) return;
+            try {
+                panel.flashNotice(CinemaMode.renderFile(fc.getSelectedFile(), null, panel::repaint));
+            } catch (Exception e) {
+                JOptionPane.showMessageDialog(frame, "Could not render " + fc.getSelectedFile().getName() + ": " + e.getMessage());
+            }
+        });
+        m.add(render);
+        JMenuItem folder = new JMenuItem("Open the renders folder");
+        folder.addActionListener(_ -> {
+            try { Desktop.getDesktop().open(CinemaMode.workDir("renders")); }
+            catch (Exception e) { panel.flashNotice("Renders are in " + CinemaMode.workDir("renders")); }
+        });
+        m.add(folder);
+        // Items that need a recorded shot are greyed out without one.
+        m.addMenuListener(new javax.swing.event.MenuListener() {
+            @Override public void menuSelected(javax.swing.event.MenuEvent e) {
+                boolean any = panel.recordedKeyCount() > 0;
+                playRec.setEnabled(any); save.setEnabled(any); clear.setEnabled(any);
+            }
+            @Override public void menuDeselected(javax.swing.event.MenuEvent e) { }
+            @Override public void menuCanceled(javax.swing.event.MenuEvent e) { }
+        });
+        return m;
+    }
+
     private static void showAbout(JFrame frame) {
         String html = """
                 <html><body style='width:400px'>
@@ -471,6 +553,20 @@ final class AppWindow {
                         - T: True / apparent positions (light-time from Earth)
                         - H: Hide/show all UI (menu, search, sidebar)
                         - K: Sky from Earth (planetarium) on / off
+                        - F7: Record the view as a key of a shot
+                        - F8: Play the recorded shot in the cinema
+
+                        In a lesson:
+                        - → / N: next step   ← : back   Esc: leave
+                        - F5: present it to a class (subtitles, steps
+                          on a timer; Space pauses, Esc stops)
+                        - Any key or click cuts a step's opening shot short
+
+                        Cinema (Cinema menu):
+                        - Space / click: play / pause   - drag the bar: scrub
+                        - ← →: 1 s (Shift: one frame)   - Home / End
+                        - N / PgUp: next / previous shot   - L: loop
+                        - H: hide the player   - R: render   - Esc: leave
 
                         Sky from Earth:
                         - Drag: look around   - Wheel / + -: zoom
@@ -540,6 +636,7 @@ final class AppWindow {
         menuBar.add(objectsMenu);
         menuBar.add(viewMenu);
         menuBar.add(missionsMenu);
+        menuBar.add(cinemaMenu(frame, panel));
 
         // Education menu: lessons (run inside this window), plus the orbit overlays for the live sim
         panel.lessonStudio = new LessonStudio(panel, panel.new LessonHost(), panel::onLessonActiveChanged);
@@ -550,6 +647,14 @@ final class AppWindow {
         studioItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_L, InputEvent.CTRL_DOWN_MASK));
         studioItem.addActionListener(_ -> panel.lessonStudio.showPicker());
         educationMenu.add(studioItem);
+        // (F5 itself is handled with the lesson keys; a menu accelerator would toggle it twice.)
+        JMenuItem presentItem = new JMenuItem("Present the Lesson to a Class     F5");
+        presentItem.setToolTipText("The view takes the whole window, the narration runs as subtitles and the steps go on by themselves");
+        presentItem.addActionListener(_ -> {
+            if (panel.lessonActive()) panel.lessonStudio.setPresenting(!panel.lessonStudio.presenting());
+            else panel.flashNotice("Start a lesson first, then present it (F5)");
+        });
+        educationMenu.add(presentItem);
         // The course bundle the picker opens on: -Dsss.course, else the one used last.
         if (System.getProperty("sss.course") == null)
             panel.lessonStudio.setCourse(LessonStudio.courseIndex(settings.get("lessons.course", "AST221")));
@@ -583,7 +688,7 @@ final class AppWindow {
 
         menuBar.add(educationMenu);
         menuBar.add(helpMenu);
-        int[] mnemonics = {KeyEvent.VK_S, KeyEvent.VK_O, KeyEvent.VK_V, KeyEvent.VK_M, KeyEvent.VK_E, KeyEvent.VK_H};
+        int[] mnemonics = {KeyEvent.VK_S, KeyEvent.VK_O, KeyEvent.VK_V, KeyEvent.VK_M, KeyEvent.VK_C, KeyEvent.VK_E, KeyEvent.VK_H};
         for (int i = 0; i < menuBar.getMenuCount(); i++) {
             JMenu menu = menuBar.getMenu(i);
             menu.setMnemonic(mnemonics[i]);

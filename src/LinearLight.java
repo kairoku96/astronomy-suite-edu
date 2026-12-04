@@ -87,6 +87,46 @@ final class LinearLight {
     }
 
     /**
+     * The brightness of airless regolith at phase angle {@code g} (radians) relative to what the
+     * lunar-Lambert function alone gives, 1 at full phase. Disc-integrated, a lunar-Lambert Moon
+     * returns 0.24 of its full-phase light at quarter phase, the real Moon 0.09: its rough,
+     * porous surface hides more and more of itself in its own shadows as the phase opens (and
+     * brightens sharply toward full, the opposition surge its geometric albedo includes). So the
+     * function sets the shading across the disc and this factor its overall level, the ratio of
+     * the Moon's measured phase curve, 0.026 g + 4·10⁻⁹ g⁴ magnitudes (g in degrees; Allen's
+     * Astrophysical Quantities), to the function's own disc integral. Mercury's measured curve
+     * (Mallama et al. 2002) runs about a quarter below the Moon's from 15° to 135° (its surge at
+     * full is sharper); the Moon's stands for it and for the airless moons.
+     */
+    static double regolithPhase(double gRad) {
+        double x = Math.max(0, Math.min(Math.PI, gRad)) / Math.PI * (PHASE_N - 1);
+        int i = Math.min(PHASE_N - 2, (int) x);
+        double f = x - i;
+        return REGOLITH_PHASE[i] * (1 - f) + REGOLITH_PHASE[i + 1] * f;
+    }
+
+    private static final int PHASE_N = 181;
+    private static final double[] REGOLITH_PHASE = new double[PHASE_N];
+    static {
+        final int N = 96;
+        for (int k = 0; k < PHASE_N; k++) {
+            double g = Math.PI * k / (PHASE_N - 1), deg = Math.toDegrees(g);
+            double lx = Math.sin(g), lz = Math.cos(g), L = lunarL(g), sum = 0;
+            for (int j = 0; j < N; j++)                          // ∫ over the unit disc, / π
+                for (int i = 0; i < N; i++) {
+                    double u = (i + 0.5) * 2.0 / N - 1, v = (j + 0.5) * 2.0 / N - 1, rr = u * u + v * v;
+                    if (rr >= 1) continue;
+                    double nz = Math.sqrt(1 - rr);
+                    sum += photometric(u * lx + nz * lz, nz, L);
+                }
+            double model = sum * 4.0 / (N * N) / Math.PI;
+            double moon = Math.pow(10, -0.4 * (0.026 * deg + 4e-9 * deg * deg * deg * deg));
+            REGOLITH_PHASE[k] = model > 1e-9 ? Math.min(1, moon / model) : 0;
+        }
+        REGOLITH_PHASE[0] = 1;
+    }
+
+    /**
      * Radiance factor of a surface lit at incidence cosine {@code mu0} and seen at emission
      * cosine {@code mu}, relative to normal light and view: the lunar-Lambert function
      * {@code 2L·μ0/(μ0+μ) + (1−L)·μ0}. With {@code L = 0} this is Lambert's {@code μ0}; regolith

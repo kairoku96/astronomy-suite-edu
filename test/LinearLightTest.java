@@ -70,4 +70,41 @@ class LinearLightTest {
         assertEquals(1 / Math.PI, LinearLight.lambertPhase(Math.PI / 2), 1e-12);   // half phase
         assertEquals(0.0, LinearLight.lambertPhase(Math.PI), 1e-12);
     }
+
+    @Test
+    void aMapsFullDiscAlbedoIsTwoThirdsOfItForLambertAndAllOfItForRegolith() {
+        // SolarSystemSimulation.albedoGain calibrates each map from these: the geometric albedo
+        // of a sphere of reflectance A is (1/π)∫ I/F over its disc at full phase.
+        for (boolean regolith : new boolean[]{false, true}) {
+            double L = regolith ? LinearLight.lunarL(0) : 0, sum = 0;
+            int n = 2000;
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++) {
+                    double u = (i + 0.5) * 2.0 / n - 1, v = (j + 0.5) * 2.0 / n - 1, rr = u * u + v * v;
+                    if (rr >= 1) continue;
+                    double mu = Math.sqrt(1 - rr);
+                    sum += LinearLight.photometric(mu, mu, L) * 4.0 / ((double) n * n);
+                }
+            assertEquals(regolith ? 1.0 : 2.0 / 3, sum / Math.PI, 1e-3, regolith ? "lunar-Lambert" : "Lambert");
+        }
+    }
+
+    @Test
+    void regolithFollowsTheMoonsMeasuredPhaseCurve() {
+        assertEquals(1, LinearLight.regolithPhase(0), 1e-12);
+        for (double deg : new double[]{30, 60, 90, 120}) {
+            double g = Math.toRadians(deg), L = LinearLight.lunarL(g), sum = 0;
+            int n = 200;
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++) {
+                    double u = (i + 0.5) * 2.0 / n - 1, v = (j + 0.5) * 2.0 / n - 1, rr = u * u + v * v;
+                    if (rr >= 1) continue;
+                    double nz = Math.sqrt(1 - rr);
+                    sum += LinearLight.photometric(u * Math.sin(g) + nz * Math.cos(g), nz, L);
+                }
+            double disc = sum * 4.0 / (n * n) / Math.PI * LinearLight.regolithPhase(g);
+            double moon = Math.pow(10, -0.4 * (0.026 * deg + 4e-9 * Math.pow(deg, 4)));
+            assertEquals(moon, disc, 0.03 * moon, "at " + deg + "°");
+        }
+    }
 }

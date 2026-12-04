@@ -63,7 +63,9 @@ final class SkyLight {
     static final double EYE_SATURATION = 0.15;
     /** Share of a star's light in the wide halo of the point spread function. */
     static final double HALO = 0.03;
-    private static final double CORE_SIGMA = 0.55, HALO_R0 = 1.5;
+    private static final double CORE_SIGMA = 0.55;
+    /** The halo's core radius (px). */
+    static final double HALO_R0 = 1.5;
     /** Below this a star's pixel-summed light can't change a display code: skip it. */
     private static final double MIN_ENERGY = 2e-5;
 

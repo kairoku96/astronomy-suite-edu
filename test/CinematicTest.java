@@ -145,6 +145,36 @@ class CinematicTest {
     }
 
     @Test
+    void theHighlightsAreKeptOffWhite() {
+        // A disc of one brightness: its highlights are that brightness, held at HIGHLIGHT.
+        double L = 0.01, n = 1000;
+        double c = Cinematic.AutoExposure.ceiling(n * L * L, n * L * L * L);
+        assertEquals(Math.log(Cinematic.AutoExposure.HIGHLIGHT / L) / Math.log(2), c, 1e-9);
+        // The eclipsed Moon's red disc with a sliver of sunlight 10 000 times brighter, on a
+        // hundredth of it: the sliver sets the ceiling, near what it alone would.
+        double red = 1e-4, sun = 1;
+        double s2 = 9900 * red * red + 100 * sun * sun, s3 = 9900 * red * red * red + 100 * sun * sun * sun;
+        double sliver = Math.log(Cinematic.AutoExposure.HIGHLIGHT / sun) / Math.log(2);
+        assertEquals(sliver, Cinematic.AutoExposure.ceiling(s2, s3), 0.01);
+        // Nothing metered: no ceiling. An exposure is held under it as far as it is metered.
+        assertEquals(Double.POSITIVE_INFINITY, Cinematic.AutoExposure.ceiling(0, 0));
+        assertEquals(3, Cinematic.AutoExposure.capped(10, 3, 1), 0);
+        assertEquals(10, Cinematic.AutoExposure.capped(10, 3, 0), 0);
+        assertEquals(2, Cinematic.AutoExposure.capped(2, 3, 1), 0);
+    }
+
+    @Test
+    void lightTheClockChangesIsFollowedInTheScenesTime() {
+        // Hours of eclipse in seconds of shot: a frame spans 500 s of the scene, far beyond the
+        // camera's own second, so the exposure is where the meter says; with the clock still,
+        // the shot's own time constant smooths it as before.
+        Cinematic.AutoExposure fast = new Cinematic.AutoExposure(), still = new Cinematic.AutoExposure();
+        fast.adapt(14, 0, 0); still.adapt(14, 0, 0);
+        assertEquals(2, fast.adapt(2, 1 / 30.0, 0.6, 500), 1e-9);
+        assertEquals(14 - 12 * (1 - Math.exp(-1 / 30.0 / 0.6)), still.adapt(2, 1 / 30.0, 0.6, 0), 1e-9);
+    }
+
+    @Test
     void framesAverageInLinearLight() {
         // One frame through the accumulator comes back unchanged.
         BufferedImage img = new BufferedImage(4, 2, BufferedImage.TYPE_INT_RGB);
@@ -167,5 +197,128 @@ class CinematicTest {
         double[] ts = Cinematic.subFrameTimes(s, 10);         // frame at t = 1 s; shutter open 0.05 s
         assertArrayEquals(new double[]{0.98125, 0.99375, 1.00625, 1.01875}, ts, 1e-12);
         assertEquals(0, Cinematic.subFrameTimes(s, 0)[0], 0);   // kept inside the shot
+    }
+    @Test
+    void aFromKeyPutsTheEyeAboveTheOtherBodyWithTheTargetAtItsRise() {
+        // Earthrise: the eye 110 km above the Moon, Earth standing 4° over the lunar horizon.
+        Cinematic.Script s = Cinematic.parse("""
+                start 2025-01-01
+                at 0  target Earth from Moon alt 110 km rise 4
+                at 6  date +1h
+                """, "x");
+        Cinematic.Pose p = s.poseAt(3, STILL);
+        double[] eye = p.eye(), moon = {3.844e8, 0, 0};
+        double R = 1.7374e6, h = 110e3;
+        double ex = eye[0] - moon[0], ey = eye[1] - moon[1], ez = eye[2] - moon[2];
+        double r = Math.sqrt(ex * ex + ey * ey + ez * ez);
+        assertEquals(R + h, r, 1);                                         // 110 km up
+        // The Earth's elevation above the local horizontal plus the horizon's dip is the rise.
+        double gx = -eye[0], gy = -eye[1], gz = -eye[2], gn = Math.sqrt(gx * gx + gy * gy + gz * gz);
+        double elev = Math.toDegrees(Math.asin((gx * ex + gy * ey + gz * ez) / (gn * r)));
+        double dip = Math.toDegrees(Math.acos(R / (R + h)));
+        assertEquals(4, elev + dip, 1e-6);
+        // The camera looks at Earth: the eye lies along (yaw, pitch) from it at the pose's distance.
+        assertEquals(Math.sqrt(eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]), p.dist, 1e-3);
+        // The Moon is below the view's centre: "down" on screen points toward it.
+        double yr = Math.toRadians(p.yaw), pr = Math.toRadians(p.pitch);
+        double[] down = {Math.sin(yr) * Math.cos(pr), Math.cos(yr) * Math.cos(pr), -Math.sin(pr)};
+        assertTrue(-(down[0] * ex + down[1] * ey + down[2] * ez) > 0.3 * r);
+        // Without rise, the eye is over the point facing Earth.
+        Cinematic.Pose q = Cinematic.parse("start 2025-01-01\nat 0 target Earth from Moon alt 1 R", "y").poseAt(0, STILL);
+        assertEquals(3.844e8 - 2 * R, q.eye()[0], 1);
+        assertThrows(IllegalArgumentException.class, () -> Cinematic.parse(
+                "start 2025-01-01\nat 0 target Earth from Moon alt 1 R span 3 R", "z"));
+        assertThrows(IllegalArgumentException.class, () -> Cinematic.parse(
+                "start 2025-01-01\nat 0 target Earth from Moon", "z"));             // no alt
+    }
+
+    /** Earth at the origin, the Moon along x, the Sun square to that line (the Moon at quarter). */
+    private static final Cinematic.Bodies QUARTER = new Cinematic.Bodies() {
+        @Override public double[] position(String n) {
+            return n.equalsIgnoreCase("Moon") ? new double[]{3.844e8, 0, 0}
+                    : n.equalsIgnoreCase("Sun") ? new double[]{0, 1.496e11, 0} : new double[]{0, 0, 0};
+        }
+        @Override public double radius(String n) { return n.equalsIgnoreCase("Moon") ? 1.7374e6 : 6.371e6; }
+        @Override public double sunAzimuth(String n) { return 90; }
+    };
+
+    @Test
+    void towardSunLevelsTheHorizonAndSunPlusLowersTheSun() {
+        double R = 1.7374e6, h = 110e3, dip = Math.toDegrees(Math.acos(R / (R + h)));
+        double[] moon = QUARTER.position("Moon"), sun = QUARTER.position("Sun");
+        double[] elev = new double[3];
+        String[] toward = {"sun", "sun+75", "sun-75"};
+        for (int j = 0; j < 3; j++) {
+            Cinematic.Pose p = Cinematic.parse("start 2025-01-01\nat 0 target Earth from Moon alt 110 km rise 3 toward "
+                    + toward[j], "x").poseAt(0, QUARTER);
+            double[] eye = p.eye();
+            double nx = eye[0] - moon[0], ny = eye[1] - moon[1], nz = eye[2] - moon[2];
+            double n = Math.sqrt(nx * nx + ny * ny + nz * nz);
+            assertEquals(R + h, n, 1);
+            // Earth still stands at its rise over the horizon.
+            double gx = -eye[0], gy = -eye[1], gz = -eye[2], g = Math.sqrt(gx * gx + gy * gy + gz * gz);
+            assertEquals(3, Math.toDegrees(Math.asin((gx * nx + gy * ny + gz * nz) / (g * n))) + dip, 1e-6);
+            // The Sun's elevation at the eye.
+            double qx = sun[0] - eye[0], qy = sun[1] - eye[1], qz = sun[2] - eye[2], q = Math.sqrt(qx * qx + qy * qy + qz * qz);
+            elev[j] = Math.toDegrees(Math.asin((qx * nx + qy * ny + qz * nz) / (q * n)));
+            // Rolled, the Moon's centre lies straight down the picture: the horizon is level.
+            double[] sc = Cinematic.screenAxes(p.yaw, p.pitch);
+            double cx = -nx, cy = -ny, cz = -nz;
+            double xr = cx * sc[0] + cy * sc[1] + cz * sc[2], xd = cx * sc[3] + cy * sc[4] + cz * sc[5];
+            double cr = Math.cos(Math.toRadians(p.roll)), sr = Math.sin(Math.toRadians(p.roll));
+            assertEquals(0, xr * cr + xd * sr, 1e-6 * n);
+            assertTrue(-xr * sr + xd * cr > 0.3 * n);
+        }
+        // "toward sun": the eye is on the line from the target's direction toward the Sun, so the
+        // Sun stands at 90° − dip + rise; turned 75° about the line to Earth, at asin(cos 75° · that).
+        double top = 90 - dip + 3;
+        assertEquals(top, elev[0], 0.2);
+        assertEquals(Math.toDegrees(Math.asin(Math.cos(Math.toRadians(75)) * Math.sin(Math.toRadians(top)))), elev[1], 0.2);
+        assertEquals(elev[1], elev[2], 0.2);
+        assertThrows(IllegalArgumentException.class, () -> Cinematic.parse(
+                "start 2025-01-01\nat 0 target Earth from Moon alt 110 km rise 3 toward sunset", "z"));
+    }
+
+    @Test
+    void aLensChangeAtAFixedSpanIsADollyZoom() {
+        Cinematic.Script s = Cinematic.parse("""
+                start 2025-01-01
+                at 0  target Earth span 3 R
+                at 4  fov 5
+                at 8  lens 50mm
+                """, "x");
+        double span = 3 * 6.371e6;
+        for (double t = 0; t <= 8; t += 0.5) {
+            Cinematic.Pose p = s.poseAt(t, STILL);
+            assertEquals(span, p.span, 1e-6 * span);                       // the framing holds
+            assertEquals(span / (2 * Math.tan(Math.toRadians(p.fov) / 2)), p.dist, 1e-6 * p.dist);   // the eye moves
+        }
+        assertEquals(Cinematic.DEFAULT_FOV, s.poseAt(0, STILL).fov, 1e-9);
+        assertEquals(1.6, s.poseAt(0, STILL).focalK(), 0);
+        assertEquals(5, s.poseAt(4, STILL).fov, 1e-9);
+        assertEquals(Math.toDegrees(2 * Math.atan(12 / 50.0)), s.poseAt(8, STILL).fov, 1e-9);
+    }
+
+    @Test
+    void aRecordedKeyPlaysBackAsTheViewItWasTakenFrom() {
+        String line = Cinematic.keyLine(0, "Moon", 4.2 * 1.7374e6, 1.7374e6, 70.25, 0, 81.5,
+                Cinematic.absoluteClock("2025-10-01T09:00:00Z"), -1.25, 20);
+        Cinematic.Script s = Cinematic.parse(Cinematic.header("test") + line + "\n", "x");
+        Cinematic.Key k = s.keys.get(0);
+        assertEquals("Moon", k.target);
+        assertEquals(4.2, k.span, 1e-9);
+        assertEquals("r", k.spanUnit);
+        assertTrue(k.yawFromSun);
+        assertEquals(70.3, k.yaw, 1e-9);                                   // to a tenth of a degree
+        assertEquals(81.5, k.pitch, 1e-9);
+        assertEquals(Cinematic.absoluteClock("2025-10-01T09:00:00Z"), k.clock, 1e-6);
+        assertEquals(-1.3, k.ev, 1e-9);
+        assertEquals(20, k.fov, 1e-9);
+        assertEquals("2025-10-01T09:00:00Z", Cinematic.isoDate(k.clock));
+        // The app's own lens isn't written; a span too wide for radii goes in AU.
+        assertFalse(Cinematic.keyLine(0, "Sun", 3 * Astro.AU_M, 6.957e8, Double.NaN, 12, 30, 0, 0,
+                Cinematic.DEFAULT_FOV).contains("fov"));
+        assertTrue(Cinematic.keyLine(0, "Sun", 3 * Astro.AU_M, 6.957e8, Double.NaN, 12, 30, 0, 0,
+                Cinematic.DEFAULT_FOV).contains("span 3 AU yaw 12"));
     }
 }

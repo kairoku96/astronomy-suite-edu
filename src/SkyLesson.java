@@ -97,15 +97,21 @@ final class SkyLesson extends LessonKit {
                 {k:Azimuth} is the direction around the horizon, measured from **north through
                 east**: N = 0°, E = 90°, S = 180°, W = 270°.
 
-                > The orange grid marks every 15° of altitude and 30° of azimuth. Drag to look
-                around; scroll to zoom; double-click to come back.
+                > The step opens at sunset: watch the sky darken, the stars come out as your eyes
+                adapt, and Saturn rise in the east. The orange grid marks every 15° of altitude
+                and 30° of azimuth. Drag to look around; scroll to zoom; double-click to come back.
                 """)
                 .watch(() -> host.skyEnu("Saturn"))
                 .sky(() -> view)
                 .enter(() -> {
-                    atUtm(); evening(); host.setTime(120);
+                    atUtm(); evening();
                     host.skyLayers(true, false, true, true);
-                    view = lookAt("Saturn", 100);
+                    view = lookAt("Saturn", 100);                    // where Saturn will be at 9 pm
+                    double nine = host.simTime();
+                    host.goToUTC(2026, 9, 21, 23, 5);                // 7:05 pm, the Sun just up
+                    host.skyDarkAdapt(8 * 60);                       // the eye takes minutes to adapt to the dark
+                    glideTo(nine, 10);
+                    host.setTime(120);
                 })
                 .controls(c -> timeSlider(c, "min", 60, 30))
                 .scene((r, hud, t) -> {

@@ -96,7 +96,7 @@ final class GLSphereRenderer implements GLEventListener {
     private boolean metering;
     private Prog meterProg;
     private int meterFbo, meterTex;
-    private final double[] meterSums = new double[2];
+    private final double[] meterSums = new double[3];
     private static final int METER_W = 128, METER_H = 64;
     private long pboSize;
 
@@ -107,10 +107,13 @@ final class GLSphereRenderer implements GLEventListener {
         // Perspective (SolarSystemSimulation.Lens): tan of the outline's angular radius (0 for an
         // orthographic globe) and the eye's distance in body radii.
         double tanA, k;
+        // A body off the view axis is drawn along each pixel's own ray (Lens.local), or lens null.
+        SolarSystemSimulation.Lens lens;
         String key; int[] rgb; int texW, texH; float lod;
         double[] pole, a, b, light;          // view-space body frame and unit Sun direction
         double spin, cloudSpin;
         double lunarL;                       // lunar-Lambert weight at this phase (0 = Lambert)
+        double phaseA = 1, shineA = 1;       // regolith's fall with phase, sunlight and planetshine (LinearLight.regolithPhase)
         boolean emissive, earth, oceanGlint, sunLimb;
         // Planetshine: light from the parent planet (unit view-space direction, linear
         // irradiance per channel relative to the Sun's) and its lunar-Lambert weight; or null.
@@ -121,9 +124,16 @@ final class GLSphereRenderer implements GLEventListener {
         // The atmosphere's table for this frame (or null), and the Sun's direction on screen
         // (unit, x right and y up, the disc's own axes).
         Atmosphere.Slice atmo; String atmoKey; double lsx, lsy;
+        // Per-ray tables for an eye near the planet (atmo is then its first), or null.
+        Atmosphere.Fan fan;
+        // Sunlight here relative to 1 AU (SolarSystemSimulation.nextIrr) times the map's
+        // calibration (nextGain): scales all of the body's light but its city lights.
+        double irr = 1;
         // Light refracted into the shadow of occluder 0 (Earth's air; see UmbraLight), or null,
         // and this body's radius in that occluder's radii.
         UmbraLight.Table umbra; double umbraScale;
+        // The Sun's disc behind the air (SolarSystemSimulation.SunBehind), or null.
+        SolarSystemSimulation.SunBehind sun;
     }
 
     GLSphereRenderer() {
@@ -182,7 +192,7 @@ final class GLSphereRenderer implements GLEventListener {
     void setMetering(boolean on) { metering = on; }
 
     /**
-     * The last frame's Σ L and Σ L² over its pixels, L the luminance of the premultiplied
+     * The last frame's Σ L, Σ L² and Σ L³ over its pixels, L the luminance of the premultiplied
      * linear light before exposure; zeros when metering is off or the frame had no bodies.
      */
     double[] meter() { return meterSums.clone(); }
@@ -205,7 +215,7 @@ final class GLSphereRenderer implements GLEventListener {
      */
     BufferedImage end(List<Rectangle> rects) {
         rects.clear();
-        meterSums[0] = meterSums[1] = 0;
+        meterSums[0] = meterSums[1] = meterSums[2] = 0;
         if (!isAvailable()) { items.clear(); return null; }
         if (items.isEmpty()) return frame != null ? frame : (frame = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB_PRE));
         // The rectangles to read back: the union of what each item covers, merged until disjoint
@@ -303,6 +313,7 @@ final class GLSphereRenderer implements GLEventListener {
         }
         atmoIds.clear();
         atmoUploaded.clear();
+        fanUploaded.clear();
     }
 
     @Override public void reshape(GLAutoDrawable d, int x, int y, int w, int h) { }
@@ -379,7 +390,7 @@ final class GLSphereRenderer implements GLEventListener {
 
     /** A quad over frame pixels [x0, x1) × [y0, y1) (y down), with texture coords 0..1 from its top-left. */
     /**
-     * Sum L and L² over the frame's W × H pixels of the high-range buffer: each pixel of a small
+     * Sum L, L² and L³ over the frame's W × H pixels of the high-range buffer: each pixel of a small
      * float target adds up one block of the frame, and the blocks are summed here.
      */
     private void meterFrame(GL2 gl, int W, int H) {
@@ -407,10 +418,10 @@ final class GLSphereRenderer implements GLEventListener {
         java.nio.FloatBuffer px = java.nio.FloatBuffer.allocate(METER_W * METER_H * 4);
         gl.glPixelStorei(GL.GL_PACK_ALIGNMENT, 4);
         gl.glReadPixels(0, 0, METER_W, METER_H, GL.GL_RGBA, GL.GL_FLOAT, px);
-        double sl = 0, sl2 = 0;
-        for (int i = 0; i < METER_W * METER_H; i++) { sl += px.get(4 * i); sl2 += px.get(4 * i + 1); }
+        double sl = 0, sl2 = 0, sl3 = 0;
+        for (int i = 0; i < METER_W * METER_H; i++) { sl += px.get(4 * i); sl2 += px.get(4 * i + 1); sl3 += px.get(4 * i + 2); }
         double pr = pre();                               // back to the light before exposure
-        meterSums[0] = sl / pr; meterSums[1] = sl2 / (pr * pr);
+        meterSums[0] = sl / pr; meterSums[1] = sl2 / (pr * pr); meterSums[2] = sl3 / (pr * pr * pr);
     }
 
     private static void quad(GL2 gl, double x0, double y0, double x1, double y1, int W, int H) {
@@ -444,6 +455,7 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glUniform1f(p.u("uSpin"), (float) Math.IEEEremainder(s.spin, 2 * Math.PI));
         gl.glUniform1f(p.u("uCloudSpin"), (float) Math.IEEEremainder(s.cloudSpin, 2 * Math.PI));
         gl.glUniform1f(p.u("uLunarL"), (float) s.lunarL);
+        gl.glUniform2f(p.u("uPhaseA"), (float) s.phaseA, (float) s.shineA);
         gl.glUniform1i(p.u("uEmissive"), s.emissive ? 1 : 0);
         gl.glUniform1i(p.u("uSunLimb"), s.sunLimb ? 1 : 0);
         boolean shine = s.shineDir != null && s.shineRGB != null;
@@ -480,10 +492,13 @@ final class GLSphereRenderer implements GLEventListener {
         boolean atmo = s.atmo != null && !s.emissive;
         gl.glUniform1i(p.u("uHasAtmo"), atmo ? 1 : 0);
         if (atmo) {
-            bindAtmosphere(gl, s.atmoKey, s.atmo);
             Atmosphere.Slice a = s.atmo;
+            int nFan = s.fan != null ? s.fan.s.length : 0;
+            if (nFan > 0) bindAtmosphereFan(gl, s.atmoKey, s.fan);
+            else bindAtmosphere(gl, s.atmoKey, s.atmo);
             gl.glUniform4f(p.u("uAtmoDim"), a.ng, a.ns, a.nphi, a.nb);
-            gl.glUniform1f(p.u("uAtmoRows"), a.rows());
+            gl.glUniform1f(p.u("uAtmoRows"), a.rows() * Math.max(1, nFan));
+            gl.glUniform3f(p.u("uFan"), nFan, nFan > 0 ? s.fan.k0 : 0, nFan > 0 ? (float) s.fan.step : 1);
             gl.glUniform1f(p.u("uAtmoTop"), (float) a.topF);
             gl.glUniform2f(p.u("uLs"), (float) s.lsx, (float) s.lsy);
         }
@@ -492,10 +507,30 @@ final class GLSphereRenderer implements GLEventListener {
         gl.glUniform1f(p.u("uRad"), (float) (0.5 * (s.radX + s.radY)));
         gl.glUniform1f(p.u("uTanA"), (float) s.tanA);
         gl.glUniform1f(p.u("uK"), (float) (s.tanA > 0 ? s.k : 0));
+        SolarSystemSimulation.Lens L = s.tanA > 0 ? s.lens : null;
+        gl.glUniform1f(p.u("uExact"), L != null ? 1f : 0f);
+        if (L != null) {
+            float[] cm = new float[9];                       // column-major
+            for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) cm[c * 3 + r] = (float) L.m[r * 3 + c];
+            gl.glUniformMatrix3fv(p.u("uM"), 1, false, cm, 0);
+            gl.glUniform3f(p.u("uO"), (float) L.ox, (float) L.oy, (float) L.pf);
+        }
         gl.glUniform1f(p.u("uPre"), pre());
-        if (s.sunLimb) {
+        gl.glUniform1f(p.u("uIrr"), (float) s.irr);
+        SolarSystemSimulation.SunBehind sb = s.emissive || s.atmo == null ? null : s.sun;
+        if (s.sunLimb || sb != null) {
             gl.glUniform1f(p.u("uSunL"), (float) SolarDisc.RADIANCE);
             gl.glUniform3fv(p.u("uLimb"), SolarDisc.N + 1, SolarDisc.LIMB, 0);
+        }
+        gl.glUniform1i(p.u("uSunOn"), sb != null ? 1 : 0);
+        if (sb != null) {
+            gl.glUniform3f(p.u("uSunDir"), (float) sb.dx, (float) sb.dy, (float) sb.dz);
+            gl.glUniform4f(p.u("uSunC"), (float) sb.chordA2, (float) sb.sin2A, (float) sb.chordStraight2, (float) sb.chordZone2);
+            gl.glUniform4f(p.u("uSunB"), (float) sb.limb.b0, (float) sb.limb.b1, (float) sb.cellB, (float) sb.tanA);
+            gl.glUniform1f(p.u("uSunK"), (float) sb.k);
+            gl.glUniform1f(p.u("uSunPix"), (float) (1 / (0.5 * (s.radX + s.radY))));
+            gl.glUniform1i(p.u("uSunN"), sb.across);
+            gl.glUniform4fv(p.u("uSunAir"), Atmosphere.Limb.N, sb.limb.t, 0);
         }
         quad(gl, s.x0, s.y0, s.x0 + s.w, s.y0 + s.h, frameW, H);
     }
@@ -523,6 +558,34 @@ final class GLSphereRenderer implements GLEventListener {
             umbraUploaded = t;
         }
         gl.glActiveTexture(GL.GL_TEXTURE0);
+    }
+
+    /** The per-ray tables last uploaded, per atmosphere. */
+    private final Map<String, Atmosphere.Fan> fanUploaded = new HashMap<>();
+
+    /** Bind (uploading when it changed) a fan of tables, stacked, to texture unit 5. */
+    private void bindAtmosphereFan(GL2 gl, String key, Atmosphere.Fan f) {
+        String k = key + "#fan";
+        gl.glActiveTexture(GL.GL_TEXTURE5);
+        Integer id = atmoIds.get(k);
+        if (id == null) {
+            int[] ids = new int[1];
+            gl.glGenTextures(1, ids, 0);
+            id = ids[0];
+            atmoIds.put(k, id);
+        }
+        gl.glBindTexture(GL.GL_TEXTURE_2D, id);
+        if (fanUploaded.get(k) != f) {
+            Atmosphere.Slice a = f.first();
+            gl.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4);
+            gl.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL_RGBA32F, a.nb, a.rows() * f.s.length, 0, GL.GL_RGBA, GL.GL_FLOAT,
+                    java.nio.FloatBuffer.wrap(f.stacked()));
+            gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR);
+            gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR);
+            gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE);
+            gl.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE);
+            fanUploaded.put(k, f);
+        }
     }
 
     private void bindAtmosphere(GL2 gl, String key, Atmosphere.Slice a) {
@@ -768,6 +831,8 @@ final class GLSphereRenderer implements GLEventListener {
         "uniform int uHasWater;\n" +
         "uniform vec3 uPole, uA, uB, uL;\n" +
         "uniform float uSpin, uCloudSpin, uLunarL, uShineL;\n" +
+        // Regolith's fall with phase (LinearLight.regolithPhase): for sunlight, for planetshine.
+        "uniform vec2 uPhaseA;\n" +
         "uniform int uEmissive, uSunLimb, uEarth, uHasNight, uHasClouds, uOceanGlint, uHasNormal, uHasSpec, uOccN, uHasShine, uHasAtmo;\n" +
         "uniform vec3 uShineDir, uShineRGB;\n" +
         "uniform vec4 uOcc[8];\n" +
@@ -778,13 +843,64 @@ final class GLSphereRenderer implements GLEventListener {
         "uniform vec2 uScale, uOff;\n" +
         "uniform float uRad;\n" +
         "uniform float uTanA, uK;\n" +
+        // Exact rays off the view axis (SolarSystemSimulation.Lens.local): the turn into the line
+        // of sight, and the centre's ray (xy) and the outline radius over the focal length (z).
+        "uniform float uExact;\n" +
+        "uniform mat3 uM;\n" +
+        "uniform vec3 uO;\n" +
         // The part of the exposure below 1, applied here (see pre()).
         "uniform float uPre;\n" +
+        // Sunlight at the body relative to 1 AU (Sphere.irr).
+        "uniform float uIrr;\n" +
         "uniform float uSunL;\n" +
         SolarDisc.GLSL +
+        // The Sun's disc behind the air (mirror of SolarSystemSimulation.SunBehind): its
+        // direction from the eye, squared chords {α, -, α + a pixel, the zone} with sin² α in y,
+        // {b0, b1, a pixel in b, tan of the angle per outline radius}, the eye's distance, a
+        // pixel (outline radii), sub-samples across the limb, the limb's rays (Atmosphere.Limb).
+        "uniform int uSunOn, uSunN;\n" +
+        "uniform vec3 uSunDir;\n" +
+        "uniform vec4 uSunC, uSunB;\n" +
+        "uniform float uSunK, uSunPix;\n" +
+        "uniform vec4 uSunAir[" + Atmosphere.Limb.N + "];\n" +
+        "vec4 sunAir(float b){\n" +
+        "  if (b >= uSunB.y) return vec4(1.0, 1.0, 1.0, 0.0);\n" +
+        "  float x = max(0.0, (b - uSunB.x)/(uSunB.y - uSunB.x))*" + (Atmosphere.Limb.N - 1) + ".0;\n" +
+        "  int i = int(min(x, " + (Atmosphere.Limb.N - 2) + ".0));\n" +
+        "  return mix(uSunAir[i], uSunAir[i + 1], x - float(i));\n" +
+        "}\n" +
+        "vec4 sunThrough(vec2 P){\n" +
+        "  float ta = uSunB.w;\n" +
+        "  vec2 T0 = P*ta; vec3 e = vec3(T0, -1.0)*inversesqrt(1.0 + dot(T0, T0)) - uSunDir;\n" +
+        "  if (dot(e, e) > uSunC.w) return vec4(0.0);\n" +
+        "  float rho = length(P);\n" +
+        "  vec2 ur = rho > 0.0 ? P/rho : vec2(1.0, 0.0), ut = vec2(-ur.y, ur.x);\n" +
+        "  float n = float(uSunN), straight = 0.0; vec3 acc = vec3(0.0);\n" +
+        "  for (int i = 0; i < 32; i++){\n" +
+        "    if (i >= uSunN) break;\n" +
+        "    float du = ((float(i) + 0.5)/n - 0.5)*uSunPix;\n" +
+        "    for (int j = 0; j < " + SolarSystemSimulation.SunBehind.ALONG + "; j++){\n" +
+        "      float dv = ((float(j) + 0.5)/" + SolarSystemSimulation.SunBehind.ALONG + ".0 - 0.5)*uSunPix;\n" +
+        "      vec2 s = (P + ur*du + ut*dv)*ta; float s2 = dot(s, s), inv = inversesqrt(1.0 + s2);\n" +
+        "      vec3 v = vec3(s, -1.0)*inv;\n" +
+        "      e = v - uSunDir;\n" +
+        "      if (dot(e, e) < uSunC.z) straight = 1.0;\n" +
+        "      float bb = uSunK*sqrt(s2)*inv;\n" +
+        "      if (bb < uSunB.x) continue;\n" +
+        "      vec4 lt = sunAir(bb);\n" +
+        "      if (lt.w > 0.0) e = cos(lt.w)*v - sin(lt.w)*inversesqrt(max(s2*(1.0 + s2), 1e-30))*vec3(s, s2) - uSunDir;\n" +
+        "      float c2 = dot(e, e);\n" +
+        "      if (c2 >= uSunC.x) continue;\n" +
+        "      acc += sunLimb(sqrt(max(0.0, 1.0 - c2*(1.0 - 0.25*c2)/uSunC.y)))*lt.rgb;\n" +
+        "    }\n" +
+        "  }\n" +
+        "  return vec4(acc*(uSunL/(n*" + SolarSystemSimulation.SunBehind.ALONG + ".0)), straight);\n" +
+        "}\n" +
         "uniform vec4 uAtmoDim;\n" +
         "uniform float uAtmoRows, uAtmoTop;\n" +
         "uniform vec2 uLs;\n" +
+        // Per-ray tables (Atmosphere.Fan): their number (0: one table), first grid index, step.
+        "uniform vec3 uFan;\n" +
         "uniform vec2 uDiffSize, uNightSize, uCloudSize;\n" +
         // Mirror of SolarSystemSimulation.eclipseFactor: the Sun is an extended disc, so the
         // shadow is 1 - (fraction of the Sun's disc the occluder covers).
@@ -876,6 +992,11 @@ final class GLSphereRenderer implements GLEventListener {
         "}\n" : "") +
         "void main(){\n" +
         "  vec2 P = gl_FragCoord.xy * uScale + uOff;\n" +
+        "  if (uExact > 0.5){\n" +
+        "    vec3 dl = uM * vec3(uO.xy + P*uO.z, -1.0);\n" +
+        "    if (dl.z < 0.0){ P = dl.xy / (-dl.z*uTanA); float rl = length(P); if (rl > 1e4) P *= 1e4/rl; }\n" +
+        "    else P = length(dl.xy) > 0.0 ? normalize(dl.xy)*1e4 : vec2(1e4, 0.0);\n" +
+        "  }\n" +
         "  float r = length(P);\n" +
           // The pixel's ray: its impact parameter b (radii), the surface point N it meets (at the
           // horizon if it misses), the direction V back to the eye and the cosine of the view angle
@@ -896,13 +1017,30 @@ final class GLSphereRenderer implements GLEventListener {
         "    float c = atmoColumn(b);\n" +
         "    vec4 g = atmo(c, uAtmoDim.z);\n" +
         "    FT = g.rgb; A = g.a;\n" +
+        "    if (uFan.x > 0.5 && uTanA > 0.0){\n" +
+          // Each ray at its own scattering angle (SolarSystemSimulation.airAlongRay): Θ from the
+          // Sun and the ray, φ about the ray from the Sun to its closest point to the centre.
+        "      float lv = dot(uL, V);\n" +
+        "      float th = acos(clamp(-lv, -1.0, 1.0));\n" +
+        "      vec3 Pc = vec3(-V.xy*(uK*V.z), uK*(1.0 - V.z*V.z));\n" +
+        "      vec3 Lp = uL - lv*V;\n" +
+        "      float cp = dot(Pc, Lp), sp = length(cross(Pc, Lp));\n" +
+        "      float row = (sp > 0.0 || cp != 0.0 ? atan(sp, cp) : 0.0) / PI * (uAtmoDim.z - 1.0);\n" +
+        "      float u = clamp(th/uFan.z - uFan.y, 0.0, uFan.x - 1.0);\n" +
+        "      float i0 = floor(u), i1 = min(i0 + 1.0, uFan.x - 1.0);\n" +
+        "      float R = uAtmoDim.z + 3.0;\n" +
+        "      sky = mix(atmo(c, i0*R + row).rgb, atmo(c, i1*R + row).rgb, u - i0);\n" +
+        "    } else {\n" +
         "    float cphi = r > 1e-6 ? dot(P, uLs) / r : 1.0;\n" +
         "    sky = atmo(c, acos(clamp(cphi, -1.0, 1.0)) / PI * (uAtmoDim.z - 1.0)).rgb;\n" +
+        "    }\n" +
         "  } else {\n" +
         "    float cov = clamp((1.0 - r) * uRad + 0.5, 0.0, 1.0);\n" +
         "    if (cov <= 0.0) discard;\n" +
         "    FT = vec3(cov); A = cov;\n" +
         "  }\n" +
+        "  vec4 sunT = vec4(0.0);\n" +
+        "  if (uSunOn == 1 && uHasAtmo == 1 && b > uSunB.x - uSunB.z && b < uSunB.y + uSunB.z) sunT = sunThrough(P);\n" +
         "  if (uTanA <= 0.0){\n" +
         "    if (r > 1.0) P /= r;\n" +
         "    float nz = sqrt(max(0.0, 1.0 - dot(P, P)));\n" +
@@ -941,7 +1079,7 @@ final class GLSphereRenderer implements GLEventListener {
         "    }\n" +
         "    float mu = dot(Nsh, V);\n" +
         "    float d = max(0.0, dot(Nsh, uL));\n" +
-        "    float sun = photometric(d, mu, uLunarL);\n" +
+        "    float sun = photometric(d, mu, uLunarL) * uPhaseA.x;\n" +
         "    float phot = sun;\n" +
             // The cast shadow takes the share of the Sun's disc the occluder hides; it dims sunlight only.
         "    ecl = uOccN > 0 ? eclipse(N) : 1.0;\n" +
@@ -956,7 +1094,7 @@ final class GLSphereRenderer implements GLEventListener {
         "      light = sun*tsun + atmo(mc, uAtmoDim.z + 2.0).rgb * ecl;\n" +
         "    }\n" +
         "    if (uUmbraOn == 1 && phot > 0.0) light += phot * umbraLight(N);\n" +
-        "    if (uHasShine == 1) light += uShineRGB * photometric(max(0.0, dot(Nsh, uShineDir)), mu, uShineL);\n" +
+        "    if (uHasShine == 1) light += uShineRGB * photometric(max(0.0, dot(Nsh, uShineDir)), mu, uShineL) * uPhaseA.y;\n" +
         "    if (uEarth == 0){\n" +
         "      col = base*light;\n" +
         "      if (uHasSpec == 1 && d > 0.0){\n" +
@@ -997,13 +1135,17 @@ final class GLSphereRenderer implements GLEventListener {
         "        if (nightW > 0.001){\n" +
         "          nightW *= (1.0 - cloud*0.7);\n" +
         "          vec3 np = MAG(uNight, vec2(u, v), uNightSize);\n" +
-        "          col += np * (" + (float) SolarSystemSimulation.NIGHT_GAIN + " * nightW);\n" +
+        "          col += np * (" + (float) SolarSystemSimulation.NIGHT_GAIN + " * nightW / uIrr);\n" +
         "        }\n" +
         "      }\n" +
         "    }\n" +
         "  }\n" +
           // Values above white are kept: the display pass rolls them off.
-        "  gl_FragColor = vec4((col*FT + sky*(r < 1.0 ? ecl : 1.0)) * uPre, A);\n" +
+        "  vec4 S = vec4((col*FT + sky*(r < 1.0 ? ecl : 1.0)) * (uPre*uIrr), A);\n" +
+          // The Sun through the air, in place of the straight-line disc it hides (not sunlight
+          // on the body: no uIrr).
+        "  S.rgb += sunT.rgb*uPre; if (sunT.a > 0.0) S.a = 1.0;\n" +
+        "  gl_FragColor = S;\n" +
         "}\n" +
         "";
     }
@@ -1040,7 +1182,7 @@ final class GLSphereRenderer implements GLEventListener {
         "}\n";
 
     /**
-     * Light meter: output pixel (i, j) sums L and L² (L = Rec. 709 luminance of the linear light)
+     * Light meter: output pixel (i, j) sums L, L² and L³ (L = Rec. 709 luminance of the linear light)
      * over its uBlock-sized block of the frame. Mirror of the CPU path's sums in SphereShader.
      */
     private static final String METER_FRAG =
@@ -1049,7 +1191,7 @@ final class GLSphereRenderer implements GLEventListener {
         "uniform vec2 uInvSize, uBlock, uFrame;\n" +
         "void main(){\n" +
         "  vec2 o = floor(gl_FragCoord.xy) * uBlock;\n" +
-        "  vec2 s = vec2(0.0);\n" +
+        "  vec3 s = vec3(0.0);\n" +
         "  for (int j = 0; j < 64; j++) {\n" +
         "    if (float(j) >= uBlock.y) break;\n" +
         "    for (int i = 0; i < 64; i++) {\n" +
@@ -1057,10 +1199,10 @@ final class GLSphereRenderer implements GLEventListener {
         "      vec2 p = o + vec2(float(i), float(j)) + 0.5;\n" +
         "      if (p.x < uFrame.x && p.y < uFrame.y) {\n" +
         "        float L = dot(texture2D(uHdr, p * uInvSize).rgb, vec3(0.2126, 0.7152, 0.0722));\n" +
-        "        s += vec2(L, L * L);\n" +
+        "        s += vec3(L, L * L, L * L * L);\n" +
         "      }\n" +
         "    }\n" +
         "  }\n" +
-        "  gl_FragColor = vec4(s, 0.0, 1.0);\n" +
+        "  gl_FragColor = vec4(s, 1.0);\n" +
         "}\n";
 }

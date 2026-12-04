@@ -1,0 +1,16 @@
+# A dolly zoom on Saturn: the view holds the rings the same size while the lens narrows from
+# 60° to 3°, so the eye has to back away from 5 to 110 radii to keep them framed. Up close the
+# near side of the rings looms and the far side shrinks into the distance; far off they flatten
+# into the even ellipse a telescope sees, and the stars behind swell as the field narrows.
+#
+#   java ... -Dsss.cine=cinematics/saturn-dolly-zoom.cine SolarSystemSimulation
+
+size 1920 1080
+fps 30
+supersample 2
+motionblur 0.5 4
+start 2019-07-09T00:00Z
+sky camera
+
+at 0    target Saturn span 5.8 R yaw sun+35 pitch 70 fov 60 exposure auto
+at 12   fov 3 date +6h

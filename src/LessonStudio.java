@@ -132,7 +132,23 @@ public final class LessonStudio extends JPanel {
         Supplier<double[]> watch;
         /** For a check: the title of the step it reviews, offered as a link back. */
         String reviews;
+        /**
+         * A few seconds of scripted camera as the step opens (a {@link Cinematic} snippet, its dates
+         * counted from the step's own clock), before the step settles into its interactive framing;
+         * any input cuts it short. On a sky step it plays in the 3-D view and dissolves to the sky.
+         */
+        String intro;
+        /** The step's exposure in stops over the view's own adaptation (re-read every frame). */
+        DoubleSupplier ev = () -> 0;
+        /** How much of the exposure is metered from the scene, as a script's {@code exposure auto}: 0 (none) … 1. */
+        double evAuto;
         Step(String title, String html) { this.title = title; this.html = html; }
+        Step intro(String script) { intro = script; return this; }
+        /** A fixed exposure, {@code stops} over the view's own (+6: 64 times the light). */
+        Step exposure(double stops) { ev = () -> stops; evAuto = 0; return this; }
+        Step exposure(DoubleSupplier stops) { ev = stops; evAuto = 0; return this; }
+        /** A metered exposure, as an eye adapting to the scene, with a bias in stops (a script's {@code auto+1}). */
+        Step autoExposure(double bias) { ev = () -> bias; evAuto = 1; return this; }
         Step only(String courseCode) { course = courseCode; return this; }
         Step watch(Supplier<double[]> p) { watch = p; return this; }
         Step reviews(String stepTitle) { reviews = stepTitle; return this; }
@@ -398,6 +414,7 @@ public final class LessonStudio extends JPanel {
         titles.add(hdrTitle);
         hdr.add(exit, BorderLayout.WEST);
         hdr.add(titles, BorderLayout.CENTER);
+
         hdr.setAlignmentX(LEFT_ALIGNMENT);
         hdr.setMaximumSize(new Dimension(Integer.MAX_VALUE, 44));
         stepBar.setAlignmentX(LEFT_ALIGNMENT);
@@ -438,7 +455,6 @@ public final class LessonStudio extends JPanel {
 
         JPanel nav = new JPanel(new GridLayout(1, 2, 10, 0));
         nav.setOpaque(false);
-        nav.setBorder(new EmptyBorder(10, 16, 14, 16));
         prevBtn.addActionListener(_ -> goStep(stepIdx - 1));
         nextBtn.addActionListener(_ -> {
             if (lesson != null && stepIdx == lesson.steps.size() - 1) exitLesson(); else goStep(stepIdx + 1);
@@ -451,7 +467,19 @@ public final class LessonStudio extends JPanel {
         nextBtn.setFocusable(false);
         nav.add(prevBtn);
         nav.add(nextBtn);
-        lessonCard.add(nav, BorderLayout.SOUTH);
+        // Present: the lesson as a lecture (see setPresenting), beside the step buttons.
+        JButton present = new JButton("▶");
+        present.setFont(uiFont(Font.PLAIN, 12f));
+        present.setFocusable(false);
+        present.setToolTipText("Present to a class (F5): the view takes the whole window, the narration runs as "
+                + "subtitles and the steps go on by themselves. Space pauses, arrows change step, Esc stops.");
+        present.addActionListener(_ -> setPresenting(true));
+        JPanel navRow = new JPanel(new BorderLayout(10, 0));
+        navRow.setOpaque(false);
+        navRow.setBorder(new EmptyBorder(10, 16, 14, 16));
+        navRow.add(present, BorderLayout.WEST);
+        navRow.add(nav, BorderLayout.CENTER);
+        lessonCard.add(navRow, BorderLayout.SOUTH);
 
         add(pickerCard(), "picker");
         add(lessonCard, "lesson");
@@ -523,6 +551,10 @@ public final class LessonStudio extends JPanel {
     /** Leaves the lesson: the simulation comes back and the panel returns to the lesson list. */
     void exitLesson() {
         if (lesson == null) return;
+        if (presenting) { presenting = false; setVisible(true); }
+        introToken++;
+        introRunning = false;
+        if (host != null) host.cutIntro();
         lesson = null;
         stepIdx = -1;
         controls = null;
@@ -555,17 +587,24 @@ public final class LessonStudio extends JPanel {
         fadeFrom = prev != null && prev.sky != s.sky ? snapshotCanvas() : null;
         stepShownT = simT;
         stepIdx = i;
+        introToken++;                                       // an intro still playing belongs to the old step
+        introRunning = false;
+        presentT = 0;
         if (host != null) {
+            host.cutIntro();
             // Every step starts from the plain heliocentric view and the naked eye; it sets up the rest.
             host.setBarycentric(false);
             host.skyOptics(Double.NaN, Double.NaN, null);
             host.skyAir(1);
             host.skyNorthUp(false);
+            host.skyDarkAdapt(0);
+            host.exposure(s.ev.getAsDouble(), s.evAuto);
             host.sky(s.sky);
         }
         s.enter.run();
         if (s.live != null) s.live.run();
         overlay.reaim();
+        if (s.intro != null && host != null) startIntro(s);
         if (s.quiz == null) markDone(i);
 
         stepCount.setText("STEP " + (i + 1) + " OF " + n + (s.quiz != null ? "  ·  CHECK YOURSELF" : ""));
@@ -578,6 +617,7 @@ public final class LessonStudio extends JPanel {
         if (s.controls != null) {
             Controls cs = new Controls(controlsBox);
             cs.changed = () -> { canvas.repaint(); cs.sync(); revalidate(); };
+            cs.touched = () -> { if (introRunning) host.cutIntro(); };   // the user is driving the step now
             controls = cs;
             s.controls.accept(controls);
         }
@@ -721,8 +761,36 @@ public final class LessonStudio extends JPanel {
         lesson.tick.accept(dt);
         Step s = step();
         if (s.live != null) s.live.run();
-        overlay.tickCamera();
+        if (!introRunning) overlay.tickCamera();               // the intro has the camera
+        host.exposure(s.ev.getAsDouble(), s.evAuto);
         if (controls != null) controls.sync();
+        tickPresent(dt);
+    }
+
+    // ---- step intros ----
+
+    /** True while the step's intro plays: the step's annotations wait for it. */
+    private boolean introRunning;
+    /** Counts steps shown, so an intro's end that arrives after its step was left is ignored. */
+    private int introToken;
+
+    boolean introRunning() { return introRunning; }
+
+    private void startIntro(Step s) {
+        final int token = introToken;
+        if (s.sky) host.sky(false);                         // intros play in the 3-D view
+        introRunning = host.playIntro(s.intro, completed -> {
+            if (token != introToken || lesson == null) return;
+            if (s.sky) {                                     // dissolve from the intro's last frame to the sky
+                fadeFrom = snapshotCanvas();
+                host.sky(true);
+            }
+            introRunning = false;
+            stepShownT = simT;                               // the annotations fade in now
+            overlay.reaim();                                 // and the camera flies on to the step's framing
+            canvas.repaint();
+        });
+        if (!introRunning && s.sky) host.sky(true);
     }
 
     // ---- the AI assistant's view of the lesson ----
@@ -828,6 +896,7 @@ public final class LessonStudio extends JPanel {
     static double smooth(double x) { x = Math.max(0, Math.min(1, x)); return x * x * (3 - 2 * x); }
 
     void paintOverlay(Graphics2D g, int w, int h) {
+        if (introRunning) { paintPresent(g, w, h); return; }    // the intro is the scene's alone
         double age = simT - stepShownT;
         BufferedImage from = fadeFrom;
         if (from != null) {
@@ -841,6 +910,7 @@ public final class LessonStudio extends JPanel {
             }
         }
         overlay.paint(g, w, h, (float) smooth(age / FADE_IN));
+        paintPresent(g, w, h);
     }
     /** Ease the camera back to the step's framing (double-click on the view). */
     void reaim() { overlay.reaim(); }
@@ -851,6 +921,18 @@ public final class LessonStudio extends JPanel {
      */
     boolean handleKey(int code) {
         if (lesson == null) return false;
+        if (presenting) {
+            switch (code) {
+                case KeyEvent.VK_SPACE -> { presentPaused = !presentPaused; if (presentDone) { presentDone = false; goStep(0); } }
+                case KeyEvent.VK_RIGHT, KeyEvent.VK_N, KeyEvent.VK_PAGE_DOWN -> { if (stepIdx < lesson.steps.size() - 1) goStep(stepIdx + 1); }
+                case KeyEvent.VK_LEFT, KeyEvent.VK_PAGE_UP -> goStep(stepIdx - 1);
+                case KeyEvent.VK_ESCAPE, KeyEvent.VK_F5 -> setPresenting(false);
+                default -> { return false; }
+            }
+            canvas.repaint();
+            return true;
+        }
+        if (code == KeyEvent.VK_F5) { setPresenting(true); return true; }
         Component focus = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
         if (focus instanceof JSlider && (code == KeyEvent.VK_LEFT || code == KeyEvent.VK_RIGHT)) return false;
         switch (code) {
@@ -859,6 +941,161 @@ public final class LessonStudio extends JPanel {
             case KeyEvent.VK_ESCAPE -> { exitLesson(); return true; }
             default -> { return false; }
         }
+    }
+
+    // ---- present mode: the lesson as a lecture ----
+
+    /**
+     * Present mode (F5): the side panel steps aside so the view has the whole window, the
+     * narration runs as subtitles, and the steps go on by themselves, each opening with its
+     * intro. Space pauses, ← / → (or a presenter's Page Up / Page Down) change step, Esc stops.
+     */
+    private boolean presenting, presentPaused, presentDone;
+    /** Seconds the current step's narration has run (it starts once the intro is over). */
+    private double presentT;
+    /** The current step's subtitles, and when each starts (s); the last time is when the step ends. */
+    private List<String> cues = List.of();
+    private double[] cueAt = {0};
+    private int cuesFor = -1;
+    /** Reading pace: a beat plus about 15 characters a second, as subtitles are timed; and the pauses. */
+    static final double CUE_CHAR_S = 1 / 15.0, CUE_BEAT_S = 0.9, CUE_MIN_S = 2.4, STEP_HOLD_S = 1.5, QUIZ_THINK_S = 12;
+
+    boolean presenting() { return presenting; }
+
+    void setPresenting(boolean on) {
+        if (lesson == null) on = false;
+        if (on == presenting) return;
+        presenting = on;
+        presentPaused = presentDone = false;
+        setVisible(!on);
+        revalidateHost();
+        if (on) goStep(stepIdx);                    // from the top of this step, intro and all
+        canvas.requestFocusInWindow();
+        canvas.repaint();
+    }
+
+    private void tickPresent(double dt) {
+        if (!presenting || lesson == null) return;
+        if (cuesFor != introToken) buildCues(step());
+        if (presentPaused || introRunning) return;
+        presentT += dt;
+        if (presentT >= cueAt[cues.size()] && !host.gliding()) {
+            if (stepIdx < lesson.steps.size() - 1) goStep(stepIdx + 1);
+            else { presentT = cueAt[cues.size()]; presentPaused = presentDone = true; }
+        }
+    }
+
+    /** A step's narration as subtitles: its paragraphs in sentences, a line or two at a time; a check's question, a pause, its answer. */
+    private void buildCues(Step s) {
+        List<String> out = new ArrayList<>();
+        List<Double> dur = new ArrayList<>();
+        java.util.function.BiConsumer<String, Double> add = (c, extra) -> {
+            out.add(c);
+            dur.add(Math.max(CUE_MIN_S, c.replace("\n", "").length() * CUE_CHAR_S + CUE_BEAT_S) + extra);
+        };
+        for (String para : plainText(s.html).split("\n\\s*\n")) {
+            String p = para.strip();
+            if (p.isEmpty() || p.startsWith("(hint)")) continue;               // what to click: not for a lecture
+            if (para.startsWith("    ")) { add.accept("$" + p, 0.8); continue; }   // an equation
+            packSentences(p.replaceAll("\\s+", " "), c -> add.accept(c, 0.0));
+        }
+        if (s.quiz != null) {
+            Quiz q = s.quiz;
+            StringBuilder b = new StringBuilder(plainText(q.question).strip());
+            for (int k = 0; k < q.options.length; k++) b.append('\n').append((char) ('A' + k)).append(". ").append(plainText(q.options[k]).strip());
+            add.accept(b.toString(), QUIZ_THINK_S);
+            packSentences("Answer: " + (char) ('A' + q.correct) + ". " + plainText(q.explain).strip().replaceAll("\\s+", " "),
+                    c -> add.accept(c, 0.0));
+        }
+        cues = out;
+        cueAt = new double[out.size() + 1];
+        for (int i = 0; i < out.size(); i++) cueAt[i + 1] = cueAt[i] + dur.get(i);
+        cueAt[out.size()] += STEP_HOLD_S;
+        cuesFor = introToken;
+    }
+
+    /** Sentences packed into subtitles of at most about 150 characters. */
+    private static void packSentences(String text, Consumer<String> cue) {
+        StringBuilder cur = new StringBuilder();
+        for (String sen : text.split("(?<=[.!?:])\\s+(?=[A-Z0-9\"“(])")) {
+            if (cur.length() > 0 && cur.length() + 1 + sen.length() > 150) { cue.accept(cur.toString()); cur.setLength(0); }
+            if (cur.length() > 0) cur.append(' ');
+            cur.append(sen);
+        }
+        if (cur.length() > 0) cue.accept(cur.toString());
+    }
+
+    /** The subtitle on screen, the step's title while its intro plays, and where the lecture is. */
+    private void paintPresent(Graphics2D g0, int w, int h) {
+        if (!presenting || lesson == null) return;
+        if (cuesFor != introToken) buildCues(step());
+        Graphics2D g = (Graphics2D) g0.create();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        Step s = step();
+        String text;
+        float a;
+        if (introRunning || cues.isEmpty()) {
+            text = "#" + s.title;
+            a = 1;
+        } else {
+            int i = 0;
+            while (i < cues.size() - 1 && presentT >= cueAt[i + 1]) i++;
+            text = cues.get(i);
+            double in = presentT - cueAt[i], out = cueAt[i + 1] - presentT;
+            a = (float) Math.max(0, Math.min(1, Math.min(in / 0.25 + 0.15, i == cues.size() - 1 ? 1 : out / 0.25)));
+        }
+        boolean title = text.startsWith("#"), eq = text.startsWith("$");
+        if (title || eq) text = text.substring(1);
+        Font f = title ? uiFont(Font.BOLD, 24f) : eq ? new Font(MATH_FONT, Font.ITALIC, 24) : uiFont(Font.PLAIN, 21f);
+        g.setFont(f);
+        FontMetrics fm = g.getFontMetrics();
+        int maxW = Math.min(w - 160, 1000);
+        List<String> lines = new ArrayList<>();
+        for (String hard : text.split("\n")) {
+            StringBuilder line = new StringBuilder();
+            for (String word : hard.split(" ")) {
+                if (line.length() > 0 && fm.stringWidth(line + " " + word) > maxW) { lines.add(line.toString()); line.setLength(0); }
+                if (line.length() > 0) line.append(' ');
+                line.append(word);
+            }
+            lines.add(line.toString());
+        }
+        int lh = fm.getHeight() + 2, bw = 0;
+        for (String l : lines) bw = Math.max(bw, fm.stringWidth(l));
+        int floor = introRunning ? h - 64 : Math.min(h - 64, overlay.hud.formulaTop - 10);   // above the step's own captions
+        int bh = lines.size() * lh + 18, bx = (w - bw) / 2 - 18, by = floor - bh;
+        g.setColor(new Color(0, 0, 0, (int) (150 * a)));
+        g.fill(new RoundRectangle2D.Double(bx, by, bw + 36, bh, 14, 14));
+        g.setColor(new Color(1f, 1f, 1f, a));
+        boolean quizLines = s.quiz != null && lines.size() > 1 && !title && !text.startsWith("Answer");
+        for (int i = 0; i < lines.size(); i++) {
+            String l = lines.get(i);
+            int x = quizLines && i > 0 ? bx + 18 : (w - fm.stringWidth(l)) / 2;
+            g.drawString(l, x, by + 9 + fm.getAscent() + i * lh);
+        }
+        // Where the lecture is, and the keys while it is paused.
+        g.setFont(uiFont(Font.BOLD, 12f));
+        String where = lesson.title.toUpperCase() + "   " + (stepIdx + 1) + " / " + lesson.steps.size()
+                + (presentDone ? "   END" : presentPaused ? "   PAUSED" : "");
+        g.setColor(new Color(1f, 1f, 1f, 0.55f));
+        g.drawString(where, w - 24 - g.getFontMetrics().stringWidth(where), 26);
+        // Progress through the step: a hairline under the subtitle.
+        double end = cueAt[cues.size()];
+        if (end > 0 && !introRunning) {
+            g.setColor(new Color(1f, 1f, 1f, 0.18f));
+            g.fillRect(w / 2 - 80, h - 50, 160, 2);
+            g.setColor(new Color(lesson.accent.getRed(), lesson.accent.getGreen(), lesson.accent.getBlue(), 200));
+            g.fillRect(w / 2 - 80, h - 50, (int) Math.round(160 * Math.min(1, presentT / end)), 2);
+        }
+        if (presentPaused) {
+            g.setFont(uiFont(Font.PLAIN, 12f));
+            String keys = presentDone ? "End of the lesson   ·   Space starts it again   ·   Esc leaves present mode"
+                                      : "Space resume   ·   ← → step   ·   Esc leave present mode";
+            g.setColor(new Color(0.8f, 0.86f, 0.95f, 0.8f));
+            g.drawString(keys, (w - g.getFontMetrics().stringWidth(keys)) / 2, h - 22);
+        }
+        g.dispose();
     }
 
     // ---- progress: which steps of each lesson the user has done, kept across runs ----
@@ -1477,6 +1714,7 @@ public final class LessonStudio extends JPanel {
             s.setFocusable(true);
             s.addChangeListener(_ -> {
                 if (syncing) return;
+                touched.run();
                 set.accept(min + (max - min) * s.getValue() / 1000.0);
             });
             p.add(top, BorderLayout.NORTH);
@@ -1504,7 +1742,7 @@ public final class LessonStudio extends JPanel {
             c.setFocusable(false);
             c.setAlignmentX(LEFT_ALIGNMENT);
             c.setMaximumSize(new Dimension(Integer.MAX_VALUE, c.getPreferredSize().height));   // the row's width, not a clipped label
-            c.addActionListener(_ -> { if (!syncing) set.accept(c.isSelected()); });
+            c.addActionListener(_ -> { if (!syncing) { touched.run(); set.accept(c.isSelected()); } });
             box.add(c);
             box.add(Box.createVerticalStrut(8));
             syncers.add(() -> { if (c.isSelected() != get.getAsBoolean()) c.setSelected(get.getAsBoolean()); });
@@ -1524,7 +1762,7 @@ public final class LessonStudio extends JPanel {
                 JToggleButton b = new JToggleButton(labels[i]);
                 b.setFont(uiFont(Font.PLAIN, 12f));
                 b.setFocusable(false);
-                b.addActionListener(_ -> { if (!syncing) set.accept(k); });
+                b.addActionListener(_ -> { if (!syncing) { touched.run(); set.accept(k); } });
                 bg.add(b);
                 g.add(b);
                 bs[i] = b;
@@ -1545,6 +1783,8 @@ public final class LessonStudio extends JPanel {
         /** The step's code cells, and a hook the studio sets so a finished run repaints the scene. */
         final List<CodeCell> cells = new ArrayList<>();
         Runnable changed = () -> { };
+        /** Told when the user works a control (the studio cuts a playing intro short). */
+        Runnable touched = () -> { };
 
         /**
          * A Python code cell: an editor (Tab indents, Ctrl+Enter runs, blanks highlighted), Run and
@@ -1703,7 +1943,7 @@ public final class LessonStudio extends JPanel {
             b.setFont(uiFont(Font.PLAIN, 12f));
             b.setFocusable(false);
             b.setAlignmentX(LEFT_ALIGNMENT);
-            b.addActionListener(_ -> r.run());
+            b.addActionListener(_ -> { touched.run(); r.run(); });
             box.add(b);
             box.add(Box.createVerticalStrut(8));
         }
@@ -1803,6 +2043,25 @@ public final class LessonStudio extends JPanel {
         /** Local clock time "HH:mm" of a sim instant. */
         String skyClock(double simSec);
         void goToUTC(int year, int month, int day, int hour, int minute);
+
+        // ---- cinematic steps ----
+
+        /**
+         * Play a step's intro in the 3-D view (see {@link Step#intro}); {@code done} is told true at
+         * its end, false when the user takes the view. False, and nothing played, if it can't be.
+         */
+        boolean playIntro(String script, Consumer<Boolean> done);
+        /** Stop an intro where it is (its {@code done} is told false). */
+        void cutIntro();
+        /** Move the clock to {@code simSec} over {@code seconds} of real time, speeding up and back down. */
+        void glideTo(double simSec, double seconds);
+        boolean gliding();
+        /** The step's exposure: {@code ev} stops over the view's own, metered in the share {@code auto} (0 … 1). */
+        void exposure(double ev, double auto);
+        /** The exposure of the frame on screen, in stops over the view's own (as it would be with no lesson exposure). */
+        double exposureEv();
+        /** The sky view's dark adaptation, in seconds of the clock (0: none; see SkyView#darkAdaptTau). */
+        void skyDarkAdapt(double tauSec);
     }
 
     // =====================================================================
@@ -2164,8 +2423,10 @@ public final class LessonStudio extends JPanel {
         final ArrayList<Object[]> rows = new ArrayList<>();
         final ArrayList<String> formulas = new ArrayList<>();
         String insetTitle; int insetW, insetH; BiConsumer<Graphics2D, Rectangle> inset;
+        /** The top of the formula captions last painted (the view's height if none): subtitles go above. */
+        int formulaTop = Integer.MAX_VALUE;
 
-        void clear() { title = null; rows.clear(); formulas.clear(); inset = null; }
+        void clear() { title = null; rows.clear(); formulas.clear(); inset = null; formulaTop = Integer.MAX_VALUE; }
         void title(String t, Color c) { title = t; titleColor = c; }
         void row(String k, String v) { row(k, v, INK); }
         void row(String k, String v, Color c) { rows.add(new Object[]{k, v, c}); }
@@ -2175,6 +2436,7 @@ public final class LessonStudio extends JPanel {
 
         void paint(Graphics2D g, int w, int h) {
             double s = Math.max(0.85, Math.min(1.3, h / 800.0));
+            formulaTop = h;
             Font kf = uiFont(Font.PLAIN, (float) (13 * s)), vf = uiFont(Font.BOLD, (float) (13.5 * s));
             Font tf = uiFont(Font.BOLD, (float) (11.5 * s));
             if (title != null || !rows.isEmpty()) {
@@ -2219,6 +2481,7 @@ public final class LessonStudio extends JPanel {
                 FontMetrics fm = g.getFontMetrics(ff);
                 int lh = (int) (fm.getAscent() * 1.25);
                 int y = h - 40 - lh * formulas.size();
+                formulaTop = y - fm.getAscent() - 4;
                 for (String f : formulas) {
                     int fw = fm.stringWidth(f);
                     int x = (w - fw) / 2;
@@ -3618,6 +3881,13 @@ public final class LessonStudio extends JPanel {
             List<Step> steps = lesson.steps;
             for (int k = 0; k < steps.size(); k++) {
                 goStep(k);
+                // An intro or a glide plays out first (-Dsss.lessonshot.intro=true: a frame each second of the intro).
+                boolean introShots = Boolean.getBoolean("sss.lessonshot.intro");
+                for (int fr = 0; (introRunning || host.gliding()) && fr < 30 * 40; fr++) {
+                    if (introShots && introRunning && fr % 30 == 0)
+                        shot(root, String.format("%s/L%d_step%02d_intro%02d.png", dir, li + 1, k + 1, fr / 30));
+                    simFrame.accept(1 / 30.0);
+                }
                 for (int fr = 0; fr < 150; fr++) simFrame.accept(1 / 30.0);   // the sim's frame also ticks the lesson
                 // -Dsss.lessonshot.solve=true: fill each code cell with its working version and run it first.
                 if (Boolean.getBoolean("sss.lessonshot.solve") && controls != null && !controls.cells.isEmpty()) {
@@ -3652,9 +3922,31 @@ public final class LessonStudio extends JPanel {
                 n++;
                 if (Boolean.getBoolean("sss.lessonshot.controls")) n += exerciseControls(dir, root, simFrame, li, k);
             }
+            if (Boolean.getBoolean("sss.lessonshot.present")) n += presentShots(dir, root, simFrame, li);
             exitLesson();
         }
         System.out.println("  rendered " + n + " lesson shots");
+    }
+
+    /**
+     * Head-less check of present mode (-Dsss.lessonshot.present=true): the lesson from its first
+     * step as a lecture, a frame every 3 s, until it reaches its third step; the subtitle
+     * schedule of each step goes to the log.
+     */
+    private int presentShots(String dir, Container root, DoubleConsumer simFrame, int li) {
+        goStep(0);
+        setPresenting(true);
+        int shots = 0, logged = -1;
+        for (int fr = 0; fr < 30 * 240 && stepIdx < 2 && !presentDone; fr++) {
+            if (cuesFor == introToken && logged != stepIdx) {
+                logged = stepIdx;
+                System.out.printf("  L%d present step %d: %d subtitles, %.1f s after its intro%n", li + 1, stepIdx + 1, cues.size(), cueAt[cues.size()]);
+            }
+            if (fr % 90 == 0) { shot(root, String.format("%s/L%d_present%03d.png", dir, li + 1, fr / 30)); shots++; }
+            simFrame.accept(1 / 30.0);
+        }
+        setPresenting(false);
+        return shots;
     }
 
     /**
@@ -3686,6 +3978,10 @@ public final class LessonStudio extends JPanel {
             for (int a = 0; a < acts.size(); a++) {
                 acts.get(a).run();
                 for (int fr = 0; fr < 75; fr++) simFrame.accept(1 / 30.0);
+                if (host.gliding()) {                                // a clock glide plays out, and the eye settles after it
+                    for (int fr = 0; fr < 30 * 30 && host.gliding(); fr++) simFrame.accept(1 / 30.0);
+                    for (int fr = 0; fr < 60; fr++) simFrame.accept(1 / 30.0);
+                }
                 if (names.get(a).endsWith("-back")) continue;        // restoring, not a new state
                 String nm = names.get(a).replaceAll("<[^>]*>", "").replaceAll("[^A-Za-z0-9]+", "-");
                 shot(root, String.format("%s/L%d_step%02d_c%02d_%s.png", dir, li + 1, k + 1, ++idx,

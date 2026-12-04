@@ -44,6 +44,11 @@ final class MissionPlayer {
         /** Make sure the bodies a mission needs are drawn. */
         void ensureVisible(String... bodies);
         void missionEnded();
+        /**
+         * Play an event's shot in place, its dates counted from {@code start}; {@code done} runs when
+         * it ends or the user takes the view. False if it couldn't be played.
+         */
+        boolean playShot(String script, double start, String title, String subtitle, Runnable done);
     }
 
     private final Host host;
@@ -60,8 +65,31 @@ final class MissionPlayer {
     private int ptrX = -1, ptrY = -1;
     private boolean ptrDown;
     private int timelineScroll = 0;
+    /** Play the events' shots as the mission reaches them. */
+    boolean eventShots = true;
+    /** The clock at the last frame, to see which shots the mission has just reached. */
+    private double lastTick = Double.NaN;
+    /** Shots played since the mission started (or the user went back before them): each plays once. */
+    private final java.util.Set<Missions.Event> shotsPlayed = new java.util.HashSet<>();
 
     MissionPlayer(Host host) { this.host = host; }
+
+    /** When an event's shot begins (UTC sim s): its first key's clock, which may be before the event. */
+    static double shotStart(Missions.Event e) {
+        try { return Cinematic.parse(e.shot, "event", e.sim).clockAt(0); }
+        catch (IllegalArgumentException ex) { return e.sim; }
+    }
+
+    /** The shot the clock has just reached, going forward from {@code from} to {@code to}, or null. */
+    private Missions.Event shotReached(double from, double to) {
+        if (!eventShots || !(to > from) || to - from > 6 * 3600) return null;
+        for (Missions.Event e : active.timeline()) {
+            if (e.shot == null || shotsPlayed.contains(e)) continue;
+            double s = shotStart(e);
+            if (s > from && s <= to) return e;
+        }
+        return null;
+    }
 
     boolean isActive() { return active != null; }
     Missions.Mission active() { return active; }
@@ -78,6 +106,8 @@ final class MissionPlayer {
         paceMul = 1;
         rotatingFrame = m.kind == Missions.Kind.LUNAR;
         timelineScroll = 0;
+        shotsPlayed.clear();
+        lastTick = Double.NaN;
         for (Missions.Craft c : m.craft) prepare(c);
         if (m.kind == Missions.Kind.LUNAR) host.ensureVisible("Earth");
         double[] span = m.span();
@@ -112,6 +142,18 @@ final class MissionPlayer {
     void tick(double dtReal) {
         if (active == null) return;
         double now = host.simTime();
+        // An event with a shot: hand the camera and the clock to it, then carry on from where it ends.
+        double from = lastTick;
+        lastTick = now;
+        Missions.Event ev = host.paused() ? null : shotReached(from, now);
+        if (ev != null) {
+            shotsPlayed.add(ev);
+            if (host.playShot(ev.shot, ev.sim, ev.title, ev.text, () -> {
+                lastTick = host.simTime();
+                autoCamera = true;
+                camReleased = false;
+            })) return;
+        }
         double[] span = active.span();
         if (now > span[1] && !host.paused()) host.setPaused(true);     // mission complete
         Missions.Craft c = followed();
@@ -729,6 +771,10 @@ final class MissionPlayer {
         double[] span = active.span();
         double t = e.sim - lead;
         if (t < span[0] && e.sim >= span[0]) t = span[0] + 1;
+        if (e.shot != null) t = Math.min(t, shotStart(e) - 5);    // in time to see its shot
+        double back = t;
+        shotsPlayed.removeIf(x -> shotStart(x) >= back);          // going back: those can play again
+        lastTick = Double.NaN;
         host.jumpTo(t);
         host.setPaused(false);
         timelineScroll = 0;

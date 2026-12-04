@@ -154,9 +154,19 @@ final class TitanLesson extends LessonKit {
                 distance east or west of Saturn changes from night to night as it orbits; the
                 fainter ones are Rhea, Dione and Tethys.
 
+                Up close, Titan is a world wrapped in orange haze, thicker than Earth's air. Seen
+                against the Sun, as the step opens, the haze lights up in a ring round its limb:
+                sunlight scattered forward by the haze particles, as it was for Cassini.
+
                 > Time runs at an hour per second: you can just see Titan creep.
                 """)
                 .sky("Saturn", () -> new double[]{0, 0, 0.2})
+                // Come in on Titan against the light: the Sun slides behind it and its haze lights up.
+                .intro("""
+                        at 0    target Titan span 30 R yaw sun+140 pitch 88 exposure auto
+                        at 4    span 8 R yaw sun+168
+                        at 8.5  span 3.4 R yaw sun+180 pitch 90
+                        """)
                 .enter(() -> {
                     setup();
                     host.goToUTC(2026, 9, 22, 2, 0);

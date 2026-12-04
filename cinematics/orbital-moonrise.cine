@@ -1,0 +1,19 @@
+# A waxing gibbous Moon rising over Earth's limb, seen from low Earth orbit (400 km) through a
+# 16°-tall lens. Earth's air lies along the horizon as a thin bright band; the Moon climbs out of
+# it as the orbit carries the camera round, about 4° a minute. "toward sun" keeps the ground below
+# in daylight and the horizon level. (At full Moon the same shot is a sunset: a Moon opposite the
+# Sun can only rise where the Sun is setting.)
+#
+#   java ... -Dsss.cine=cinematics/orbital-moonrise.cine SolarSystemSimulation
+
+size 1920 1080
+fps 30
+supersample 2
+motionblur 0.5 4
+start 2025-07-07T00:00Z
+sky camera
+adapt 1.0
+
+at 0    target Moon from Earth alt 400 km rise 0.4 toward sun fov 16 exposure auto
+at 6    rise 2.4 date +30s
+at 12   rise 4.4 date +1m

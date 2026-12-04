@@ -195,6 +195,15 @@ final class SphereRaster {
      * {@code viewW × viewH} is the component's size; the graphics clip narrows it further.
      */
     static Window window(Graphics2D g2, double cx, double cy, double halfX, double halfY, int viewW, int viewH) {
+        return window(g2, cx, cy, cx - halfX, cy - halfY, cx + halfX, cy + halfY, viewW, viewH);
+    }
+
+    /**
+     * The window of the box [ux0, ux1] × [uy0, uy1] (user pixels) that is on screen, for a body
+     * centred at (cx, cy) (which need not be in the box), or null if none of it is.
+     */
+    static Window window(Graphics2D g2, double cx, double cy, double ux0, double uy0, double ux1, double uy1,
+                         int viewW, int viewH) {
         Window win = new Window();
         AffineTransform at = g2.getTransform();
         double tx = 0, ty = 0;
@@ -210,10 +219,10 @@ final class SphereRaster {
             bx0 = Math.max(bx0, clip.x * win.sx + tx); by0 = Math.max(by0, clip.y * win.sy + ty);
             bx1 = Math.min(bx1, (clip.x + clip.width) * win.sx + tx); by1 = Math.min(by1, (clip.y + clip.height) * win.sy + ty);
         }
-        int x0 = (int) Math.floor(Math.max(bx0, win.cx - halfX * win.sx - 1));
-        int y0 = (int) Math.floor(Math.max(by0, win.cy - halfY * win.sy - 1));
-        int x1 = (int) Math.ceil(Math.min(bx1, win.cx + halfX * win.sx + 1));
-        int y1 = (int) Math.ceil(Math.min(by1, win.cy + halfY * win.sy + 1));
+        int x0 = (int) Math.floor(Math.max(bx0, ux0 * win.sx + tx - 1));
+        int y0 = (int) Math.floor(Math.max(by0, uy0 * win.sy + ty - 1));
+        int x1 = (int) Math.ceil(Math.min(bx1, ux1 * win.sx + tx + 1));
+        int y1 = (int) Math.ceil(Math.min(by1, uy1 * win.sy + ty + 1));
         if (x1 <= x0 || y1 <= y0) return null;
         win.x0 = x0; win.y0 = y0; win.w = x1 - x0; win.h = y1 - y0;
         long px = (long) win.w * win.h;
