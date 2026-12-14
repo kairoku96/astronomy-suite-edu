@@ -1491,6 +1491,17 @@ public class SolarSystemSimulation extends JPanel
     boolean metering = false;
     /** Σ L, Σ L² and Σ L³ over the last frame's body pixels (L: luminance of the linear light, before exposure). */
     final double[] meterSums = new double[3];
+    /**
+     * The frame the meter is reading ({@link #meterFrame}, counted up each tick and each
+     * head-less paint) and the one its sums were last cleared for. A wide window is painted by
+     * Swing in strips, one {@code paintComponent} call each, and the strips of one frame must
+     * add up: clearing the sums in every call left only the last strip's light (often bare sky),
+     * so the exposure metered nothing and the highlight ceiling held nothing back.
+     */
+    private long meterFrame, meterCleared = -1;
+
+    /** Start metering a new frame: the next paint clears the sums before it adds its light. */
+    private void nextMeterFrame() { meterFrame++; }
 
     /** Add one block of pixels' light sums to the frame's meter (any thread). */
     void addMeter(double sumL, double sumL2, double sumL3) {
@@ -1594,16 +1605,11 @@ public class SolarSystemSimulation extends JPanel
         gpuFrame = null;
         f.canvas().dispose();
         f.overlay().dispose();
-        BufferedImage bodies = f.gl().end(gpuRects);
-        if (metering && bodies != null) { double[] m = f.gl().meter(); addMeter(m[0], m[1], m[2]); }
         int[] cv = f.canvasPx(), ov = f.overlayPx();
         int w = f.w();
-        if (bodies != null) {
-            int[] bp = ((DataBufferInt) bodies.getRaster().getDataBuffer()).getData();
-            int bs = bodies.getWidth();
-            for (Rectangle r : gpuRects)
-                parallelRows(r.y, r.y + r.height, r.width, (y0, y1) -> blendOver(bp, bs, cv, w, r.x, r.x + r.width, y0, y1, false));
-        } else {
+        boolean drawn = f.gl().end(gpuRects, cv, w);        // the bodies, blended straight onto the sky
+        if (metering && drawn) { double[] m = f.gl().meter(); addMeter(m[0], m[1], m[2]); }
+        if (!drawn) {
             System.err.println("GPU frame failed, using the CPU path: " + f.gl().lastError());
             gpuSpheres = false;
             repaint();
@@ -1622,20 +1628,23 @@ public class SolarSystemSimulation extends JPanel
      * {@code clear} zeroes each source pixel once used (the overlay, ready for the next frame).
      */
     private static void blendOver(int[] src, int sStride, int[] dst, int dStride, int x0, int x1, int y0, int y1, boolean clear) {
-        for (int y = y0; y < y1; y++) {
-            int si = y * sStride + x0, di = y * dStride + x0;
-            for (int x = x0; x < x1; x++, si++, di++) {
-                int s = src[si];
-                if (s == 0) continue;
-                if (clear) src[si] = 0;
-                int a = s >>> 24;
-                if (a == 255) { dst[di] = s & 0xFFFFFF; continue; }
-                int d = dst[di], ia = 255 - a;
-                int r = ((s >> 16) & 0xFF) + (((d >> 16) & 0xFF) * ia + 127) / 255;
-                int g = ((s >> 8) & 0xFF) + (((d >> 8) & 0xFF) * ia + 127) / 255;
-                int b = (s & 0xFF) + ((d & 0xFF) * ia + 127) / 255;
-                dst[di] = (Math.min(255, r) << 16) | (Math.min(255, g) << 8) | Math.min(255, b);
-            }
+        for (int y = y0; y < y1; y++)
+            blendRowOver(src, y * sStride + x0, dst, y * dStride + x0, x1 - x0, clear);
+    }
+
+    /** {@link #blendOver} for {@code n} pixels of one row: {@code src[si…]} over {@code dst[di…]}. */
+    static void blendRowOver(int[] src, int si, int[] dst, int di, int n, boolean clear) {
+        for (int e = si + n; si < e; si++, di++) {
+            int s = src[si];
+            if (s == 0) continue;
+            if (clear) src[si] = 0;
+            int a = s >>> 24;
+            if (a == 255) { dst[di] = s & 0xFFFFFF; continue; }
+            int d = dst[di], ia = 255 - a;
+            int r = ((s >> 16) & 0xFF) + (((d >> 16) & 0xFF) * ia + 127) / 255;
+            int g = ((s >> 8) & 0xFF) + (((d >> 8) & 0xFF) * ia + 127) / 255;
+            int b = (s & 0xFF) + ((d & 0xFF) * ia + 127) / 255;
+            dst[di] = (Math.min(255, r) << 16) | (Math.min(255, g) << 8) | Math.min(255, b);
         }
     }
 
@@ -1741,6 +1750,7 @@ public class SolarSystemSimulation extends JPanel
             glSpheresTried = true;
             try {
                 glSpheres = new GLSphereRenderer();
+                glSpheres.setMapLoading(SYNC_TEXTURE_LOADS, this::repaint);
                 if (!glSpheres.isAvailable()) {
                     System.err.println("GPU spheres unavailable, using CPU path: " + glSpheres.lastError());
                 }
@@ -1750,6 +1760,33 @@ public class SolarSystemSimulation extends JPanel
             }
         }
         return glSpheres;
+    }
+
+    /** True once creating the GPU renderer has been tried and failed. */
+    boolean gpuKnownUnavailable() {
+        return glSpheresTried && (glSpheres == null || !glSpheres.isAvailable());
+    }
+
+    /**
+     * Start the slow one-time setup the first frame needs on background threads, so it runs
+     * while the window is built rather than one piece after another inside the first paint:
+     * JOGL's global initialisation (on Windows about 2–3 s of driver and native-library
+     * probing) and the star catalogue and sky maps. Each is a synchronized singleton, so the
+     * first frame just waits for whatever has not finished and nothing is built twice.
+     */
+    private static void warmUpInBackground() {
+        Thread sky = new Thread(() -> { StarCatalog.get(); SkyLight.get(); }, "sky-warmup");
+        sky.setDaemon(true);
+        sky.start();
+        // The GL half only where it is tested: elsewhere JOGL is first touched by the first frame.
+        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
+        if (windows && System.getProperty("sss.cpu") == null) {
+            Thread gl = new Thread(() -> {
+                try { com.jogamp.opengl.GLProfile.initSingleton(); } catch (Throwable ignored) { }  // the first frame reports it
+            }, "gl-warmup");
+            gl.setDaemon(true);
+            gl.start();
+        }
     }
 
 
@@ -2756,7 +2793,9 @@ public class SolarSystemSimulation extends JPanel
         int x0 = (int) Math.floor(cx) - reach, y0 = (int) Math.floor(cy) - reach, bw = 2 * reach + 1, bh = bw;
         float[] buf = new float[bw * bh * 3];
         SkyLight.splat(buf, bw, bh, cx - x0, cy - y0, er, eg, eb);
-        if (metering && E > 0) {                               // the meter reads the light before exposure
+        Rectangle clip = g2.getClipBounds();                   // a strip of a wide window: the point is metered
+        boolean meterHere = clip == null || clip.contains(px, py);   // in the one strip that holds it
+        if (metering && E > 0 && meterHere) {                  // the meter reads the light before exposure
             double sL = 0, sL2 = 0, sL3 = 0;
             for (int o = 0; o < buf.length; o += 3) {
                 double Y = (0.2126 * buf[o] + 0.7152 * buf[o + 1] + 0.0722 * buf[o + 2]) / E;
@@ -2863,7 +2902,10 @@ public class SolarSystemSimulation extends JPanel
         int cx = getWidth() / 2, cy = getHeight() / 2;
         pendingLabels.clear();   // collected during this paint, placed non-overlapping at the end
         gpuFrame = null;         // (a frame cut short by an exception is dropped)
-        synchronized (meterSums) { meterSums[0] = meterSums[1] = meterSums[2] = 0; }
+        if (meterCleared != meterFrame) {             // the first strip of a new frame (see meterFrame)
+            meterCleared = meterFrame;
+            synchronized (meterSums) { meterSums[0] = meterSums[1] = meterSums[2] = 0; }
+        }
 
         lastPaint3D = !earthExplorerActive && !skyViewActive;
         // Google-Earth-style surface explorer takes over the whole canvas when active.
@@ -4948,7 +4990,7 @@ public class SolarSystemSimulation extends JPanel
                 img = small;
             }
             int w = img.getWidth(), h = img.getHeight();
-            outPix[0] = img.getRGB(0, 0, w, h, null, 0, w);
+            outPix[0] = Pixels.argb(img);
             outWH[0] = w; outWH[1] = h;
             return true;
         } catch (Exception e) {
@@ -5896,7 +5938,7 @@ public class SolarSystemSimulation extends JPanel
                 img = small;
             }
             int w = img.getWidth(), h = img.getHeight();
-            int[] px = img.getRGB(0, 0, w, h, null, 0, w);
+            int[] px = Pixels.argb(img);
             texPixels.put(cacheKey, px);
             texSize.put(cacheKey, new int[]{w, h});
             return true;
@@ -7157,10 +7199,6 @@ public class SolarSystemSimulation extends JPanel
         lens.turn(Lv, 0);                                     // ... along Saturn's line of sight
         double lx = Lv[0], ly = Lv[1], lz = Lv[2];
         double lDotPole = lx * pX + ly * pY + lz * pZ;
-        // The atmosphere (see Atmosphere), as drawTexturedSphere shades it: its light and its
-        // dimming of the cloud deck under it, against the Sun's direction on screen.
-        final Atmosphere.Fan airFan = atmo != null ? airFan(atmo, lens, Lv, px, py, pr, sunAlpha, lens.cos2A / rad) : null;
-        final Atmosphere.Slice air = airFan != null ? airFan.first() : atmo != null ? atmo.slice(lz, sunAlpha, lens.cos2A / rad) : null;
         double lsn = Math.hypot(lx, ly);
         final double lsx = lsn > 1e-12 ? lx / lsn : 1, lsy = lsn > 1e-12 ? ly / lsn : 0;
         // Ring photometry: a thin slab of single-scattering particles (Chandrasekhar's
@@ -7175,6 +7213,54 @@ public class SolarSystemSimulation extends JPanel
         // Normalise so a mid-opacity ring lit and seen at 30° keeps the look it had when shading
         // scaled display codes by 0.9 — about 0.9^2.2 in linear light.
         final double refShade = Math.pow(0.9, 2.2) / ringReflect(0.5, 0.5, 0.5, true);
+        final boolean ringPlane = lut != null && (persp || Math.abs(pZ) > 1e-6);
+        final boolean ringShadow = lut != null && Math.abs(lDotPole) > 1e-6;
+
+        // --- GPU: the same planet and rings, shaded by the sphere shader's ring mode at full
+        // device resolution. The overlay loses the disc (and its air) as for any body, and is
+        // dimmed under the rings by their opacity, so what was painted before Saturn shows
+        // through the ring gaps and the Cassini division as it would behind the CPU's rings. ---
+        if (gpuFrame != null) {
+            double radDev = 0.5 * (radX + radY);
+            double radDevTex = radDev * lens.nadirGain();
+            GLSphereRenderer.Sphere s = new GLSphereRenderer.Sphere();
+            s.x0 = win.x0; s.y0 = win.y0; s.w = win.w; s.h = win.h;
+            s.cx = win.cx; s.cy = win.cy; s.radX = radX; s.radY = radY;
+            s.tanA = lens.tanA; s.k = lens.k; s.lens = lens.exact ? lens : null;
+            TexLevel top = texFinest("saturn", radDevTex);
+            s.key = "saturn"; s.rgb = top.px(); s.texW = top.w(); s.texH = top.h(); s.lod = lod(top, radDevTex);
+            s.pole = new double[]{pX, pY, pZ};
+            s.a = new double[]{aX, aY, aZ};
+            s.b = new double[]{bX, bY, bZ};
+            s.light = Lv;
+            s.irr = irr;
+            s.spin = spin; s.cloudSpin = spin; s.emissive = emissive;
+            s.sunAlpha = sunAlpha;
+            double airOut = 1;
+            if (atmo != null) {
+                Atmosphere.Fan fan = airFan(atmo, lens, Lv, px, py, pr, sunAlpha, lens.cos2A / radDev);
+                s.atmo = fan != null ? fan.first() : atmo.slice(lz, sunAlpha, lens.cos2A / radDev);   // a pixel's width in b at the limb
+                s.fan = fan;
+                s.atmoKey = atmo.name; s.lsx = lsx; s.lsy = lsy;
+                airOut = lens.screenOfB(1 + s.atmo.topF);
+            }
+            if (lut != null) {
+                s.ringLut = lut; s.ringIn = RING_INNER; s.ringOut = RING_OUTER;
+                s.ringMu0 = mu0; s.ringMu = mu; s.ringLit = litSide; s.ringLDotPole = lDotPole;
+                s.ringRefShade = refShade; s.ringFill = RING_SHADOW_FILL;
+                s.ringPlane = ringPlane; s.ringShadow = ringShadow;
+            }
+            gpuFrame.gl().sphere(s);
+            if (lens.exact) clearFromOverlay(win, lens, radX, radY, airOut);
+            else clearFromOverlay(win.cx, win.cy, radX * airOut, radY * airOut);
+            if (ringPlane) dimOverlayUnderRings(win, lens, radX, radY, pX, pY, pZ, mu, lut);
+            return true;
+        }
+
+        // The atmosphere (see Atmosphere), as drawTexturedSphere shades it: its light and its
+        // dimming of the cloud deck under it, against the Sun's direction on screen.
+        final Atmosphere.Fan airFan = atmo != null ? airFan(atmo, lens, Lv, px, py, pr, sunAlpha, lens.cos2A / rad) : null;
+        final Atmosphere.Slice air = airFan != null ? airFan.first() : atmo != null ? atmo.slice(lz, sunAlpha, lens.cos2A / rad) : null;
 
         // Per-frame tables over the ring map's 256 opacity levels: the line-of-sight opacity,
         // the slab photometry and the sunlight let through to the planet depend only on the
@@ -7193,8 +7279,6 @@ public class SolarSystemSimulation extends JPanel
         final int[] tex = t.px(); final int tw = t.w(), th = t.h();
         int[] out = SphereRaster.raster(win.rw, win.rh);
         int stride = SphereRaster.stride();
-        final boolean ringPlane = lut != null && (persp || Math.abs(pZ) > 1e-6);
-        final boolean ringShadow = lut != null && Math.abs(lDotPole) > 1e-6;
         final double inner = rad > 0.5 ? (1 - 0.5 / rad) * (1 - 0.5 / rad) : 0;
         final double airR = air != null ? lens.screenOfB(1 + air.topF) : 1;
         final double outer = air != null ? airR * airR : (1 + 0.5 / rad) * (1 + 0.5 / rad);
@@ -7356,6 +7440,61 @@ public class SolarSystemSimulation extends JPanel
 
         SphereRaster.blit(g2, win);
         return true;
+    }
+
+    /**
+     * Dim the GPU frame's overlay under Saturn's rings by their opacity along each pixel's line
+     * of sight, as drawing them over it would (see {@link #drawSaturn}): the same ray to the ring
+     * plane and the same profile, for just the overlay pixels that hold something.
+     */
+    private void dimOverlayUnderRings(SphereRaster.Window win, Lens lens, double radX, double radY,
+                                      double pX, double pY, double pZ, double mu, int[] lut) {
+        GpuFrame f = gpuFrame;
+        int[] ov = f.overlayPx();
+        int w = f.w();
+        int xa = Math.max(0, win.x0), xb = Math.min(w, win.x0 + win.w);
+        int ya = Math.max(0, win.y0), yb = Math.min(f.h(), win.y0 + win.h);
+        if (xa >= xb || ya >= yb) return;
+        final boolean persp = lens.persp();
+        final double k = lens.k, ix = 1.0 / radX, iy = 1.0 / radY;
+        final int lutN = lut.length;
+        final double ringScale = (lutN - 1) / (RING_OUTER - RING_INNER);
+        parallelRows(ya, yb, xb - xa, (y0, y1) -> {
+            double[] ray = new double[6], lq = new double[2];
+            for (int y = y0; y < y1; y++) {
+                int row = y * w;
+                double ny0 = -(y + 0.5 - win.cy) * iy;
+                for (int x = xa; x < xb; x++) {
+                    int p = ov[row + x];
+                    if (p == 0) continue;
+                    double nx = (x + 0.5 - win.cx) * ix, ny = ny0;
+                    if (lens.exact) { lens.local(nx, ny, lq); nx = lq[0]; ny = lq[1]; }
+                    double qx = nx, qy = ny, qz, rmu = mu;
+                    if (persp) {
+                        lens.ray(nx, ny, ray);
+                        double dn = -(pX * ray[3] + pY * ray[4] + pZ * ray[5]);
+                        if (Math.abs(dn) <= 1e-12) continue;
+                        double tr = -pZ * k / dn;
+                        if (tr <= 0) continue;
+                        qx = -tr * ray[3]; qy = -tr * ray[4]; qz = k - tr * ray[5];
+                        rmu = Math.max(1e-3, Math.abs(dn));
+                    } else {
+                        qz = -(nx * pX + ny * pY) / pZ;
+                    }
+                    double rr = Math.sqrt(qx * qx + qy * qy + qz * qz);
+                    if (rr < RING_INNER || rr > RING_OUTER) continue;
+                    double fr = (rr - RING_INNER) * ringScale;
+                    int i0 = (int) fr, i1 = Math.min(lutN - 1, i0 + 1);
+                    int a0 = (lerpARGB(lut[i0], lut[i1], fr - i0) >>> 24) & 0xFF;
+                    if (a0 == 0) continue;
+                    double ra = 1 - Math.exp(-ringTau(a0) / rmu);
+                    int kk = (int) ((1 - ra) * 256);
+                    int rb = (((p & 0x00FF00FF) * kk) >>> 8) & 0x00FF00FF;
+                    int ag = (((p >>> 8) & 0x00FF00FF) * kk) & 0xFF00FF00;
+                    ov[row + x] = ag | rb;
+                }
+            }
+        });
     }
 
     /**
@@ -7884,6 +8023,7 @@ public class SolarSystemSimulation extends JPanel
      * </ol>
      */
     void advanceFrame(double dtReal) {
+        nextMeterFrame();                                       // what is painted after this tick is a new frame
         if (cinema != null) { cinemaFrame(dtReal); return; }   // the script has the clock and the camera
         if (shot != null) {                                     // a shot in place: likewise, while it plays
             shotFrame(dtReal);
@@ -8750,6 +8890,7 @@ public class SolarSystemSimulation extends JPanel
     /** Head-less: draw the frame off screen, as the app would each frame, so a metered exposure has its readings. */
     void paintForMeter() {
         if (!metering) return;
+        nextMeterFrame();
         int w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
         if (meterScratch == null || meterScratch.getWidth() != w || meterScratch.getHeight() != h)
             meterScratch = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
@@ -9637,6 +9778,7 @@ public class SolarSystemSimulation extends JPanel
 
     /** Draw the current scene into {@code img} at {@code ss}× the view's size. */
     private void paintCinematic(BufferedImage img, int ss) {
+        nextMeterFrame();
         Graphics2D g = img.createGraphics();
         g.setColor(Color.BLACK);
         g.fillRect(0, 0, img.getWidth(), img.getHeight());
@@ -9698,6 +9840,9 @@ public class SolarSystemSimulation extends JPanel
             p.benchFollow(2, -1, 0.85 * H / (RADIUS_M[2] * METERS_TO_PIXELS));
             p.simulationPaused = true;
         }));
+        // Last, as it leaves the cinema open. -Dsss.bench.cine: another script (e.g. without iris rays).
+        scenes.add(new Scene("Earthrise cinema", () -> p.benchCinematic(
+                System.getProperty("sss.bench.cine", "cinematics/earthrise.cine"), 8.0)));
         String only = System.getProperty("sss.bench.only");
         System.out.printf("%-16s %9s %9s %9s%n", "view", "update", "paint", "frame");
         for (Scene s : scenes) {
@@ -9726,6 +9871,18 @@ public class SolarSystemSimulation extends JPanel
                 try { ImageIO.write(bi, "png", new File(shotDir, s.label().replace(' ', '_').replace(",", "") + ".png")); }
                 catch (Exception ignored) { }
             }
+        }
+    }
+
+    /** Bench framing: script {@code path} playing in the cinema, as F7 plays it, from {@code t} seconds in. */
+    private void benchCinematic(String path, double t) {
+        try {
+            File f = new File(path);
+            Cinematic.Script sc = Cinematic.parse(Files.readString(f.toPath()), f.getName().replaceFirst("\\.[^.]*$", ""));
+            enterCinema(java.util.List.of(new CinemaMode.Shot(sc, f, sc.name, "")));
+            cinema.seek(t);
+        } catch (Exception e) {
+            throw new IllegalStateException("bench script " + path, e);
         }
     }
 
@@ -9784,6 +9941,15 @@ public class SolarSystemSimulation extends JPanel
     }
 
     public static void main(String[] args) {
+        // JOGL also probes OpenGL ES (EGL) when it starts, which on Windows costs 1–2 s; only
+        // desktop GL is ever used here. -Djogl.disable.opengles=false on the command line wins.
+        if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")
+                && System.getProperty("jogl.disable.opengles") == null)
+            System.setProperty("jogl.disable.opengles", "true");
+        // The interactive app (no head-less mode below): start the first frame's setup now.
+        if (java.util.stream.Stream.of("sss.icon", "sss.selftest", "sss.shot", "sss.missionshot", "sss.lessonshot",
+                "sss.aligncheck", "sss.bench", "sss.cine").allMatch(k -> System.getProperty(k) == null))
+            warmUpInBackground();
         // Icon mode: ray-trace Saturn as the 1024 px app icon (the .icns source, committed as
         // assets/icon/orrerium.png) and exit. It fills the 824 px grid Apple's icon template
         // leaves inside the canvas.

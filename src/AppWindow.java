@@ -449,10 +449,10 @@ final class AppWindow {
         viewMenu.add(toggle(toggles, panel, System.getProperty("sss.cpu") == null ? "view.gpuRender" : null,
                 "GPU rendering", KeyEvent.VK_G,
                 () -> panel.gpuSpheres, v -> {
-                    if (v) {
-                        GLSphereRenderer r = panel.gpuRenderer();
-                        v = r != null && r.isAvailable();      // no GPU available: keep CPU path
-                    }
+                    // Refuse only a GPU already found missing. Making the GL context here would
+                    // hold up the window while the saved settings are applied; the first frame
+                    // makes it instead, and drops to the CPU path if there is none.
+                    if (v && panel.gpuKnownUnavailable()) v = false;
                     panel.gpuSpheres = v;
                 }));
         viewMenu.addSeparator();

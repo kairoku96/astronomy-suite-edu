@@ -1,0 +1,5 @@
+# Built by scripts/build_detail_patch.py from LOLA LDEM_256 and the CGI Moon Kit colour.
+lon -114 -63
+lat 69 78
+normal moon_earthrise_normal.jpg
+diffuse moon_earthrise_diffuse.jpg

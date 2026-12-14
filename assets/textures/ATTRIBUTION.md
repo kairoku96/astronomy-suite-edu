@@ -44,6 +44,12 @@ NASA imagery is not copyrighted and may be used freely (with attribution) per NA
 media guidelines. The night lights and clouds are an emissive night-side layer and a
 rotating cloud layer on Earth.
 
+- `patches/moon_earthrise_*.jpg` — detail for close-ups (see `patches/README.md`), built by
+  `scripts/build_detail_patch.py`: normals from LOLA gridded elevation at 256 px/degree
+  (LDEM_256, PDS LRO-L-LOLA-4-GDR-V1.0; NASA/GSFC/MIT), https://imbrium.mit.edu/DATA/LOLA_GDR/,
+  and colour cropped from the CGI Moon Kit's full-resolution LROC mosaic (lroc_color_poles.tif,
+  27360 × 13680; NASA SVS 4720, above).
+
 ## Normal maps
 
 The `*_normal.jpg` maps are tangent-space (red east, green north, blue up, each stored as

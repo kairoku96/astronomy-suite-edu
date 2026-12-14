@@ -337,7 +337,12 @@ final class Atmosphere {
      * from radius {@code r}, for a Sun at zenith cosine {@code mu}: what softens the shadow edge.
      */
     static double sunVisible(double r, double mu, double alpha) {
-        double e = Math.asin(Math.max(-1, Math.min(1, mu))) - Math.asin(horizonMu(r));
+        return sunVisibleAbove(Math.asin(horizonMu(r)), mu, alpha);
+    }
+
+    /** {@link #sunVisible} with the horizon's elevation {@code eh} = asin(horizonMu(r)) given. */
+    static double sunVisibleAbove(double eh, double mu, double alpha) {
+        double e = Math.asin(Math.max(-1, Math.min(1, mu))) - eh;
         double x = e / Math.max(alpha, 1e-6);
         if (x >= 1) return 1;
         if (x <= -1) return 0;
@@ -757,7 +762,7 @@ final class Atmosphere {
                 else if (m <= march) { double u = 1 - m / (double) march; z[m] = -z1 * u * u; }
                 else { double u = (m - march) / (double) march; z[m] = z1 * u * u; }
             }
-            double[] r = new double[n + 1], w = new double[n + 1], muHi = new double[n + 1], muLo = new double[n + 1];
+            double[] r = new double[n + 1], w = new double[n + 1], muHi = new double[n + 1], muLo = new double[n + 1], eh = new double[n + 1];
             Radial[] rad = new Radial[n + 1];
             double[][] prof = new double[n + 1][S];
             double[][] tv = new double[n + 1][3];               // view transmittance, node → viewer
@@ -766,9 +771,9 @@ final class Atmosphere {
                 double h = r[m] - 1;
                 for (int s = 0; s < S; s++) prof[m][s] = sp[s].profile(h);
                 rad[m] = radial(r[m]);
-                double eh = Math.asin(horizonMu(r[m]));             // the Sun is wholly up above muHi, down below muLo
-                muHi[m] = Math.sin(Math.min(Math.PI / 2, eh + sunAlpha));
-                muLo[m] = Math.sin(eh - sunAlpha);
+                eh[m] = Math.asin(horizonMu(r[m]));                 // the Sun is wholly up above muHi, down below muLo
+                muHi[m] = Math.sin(Math.min(Math.PI / 2, eh[m] + sunAlpha));
+                muLo[m] = Math.sin(eh[m] - sunAlpha);
                 w[m] = 0.5 * ((m < n ? z[m + 1] : z[m]) - (m > 0 ? z[m - 1] : z[m]));
             }
             double[] od = new double[3];
@@ -801,7 +806,7 @@ final class Atmosphere {
                 for (int m = 0; m <= n; m++) {
                     double mus = (b * lx + z[m] * lz) / r[m];
                     if (mus <= muLo[m]) continue;
-                    double vis = mus >= muHi[m] ? 1 : sunVisible(r[m], mus, sunAlpha);
+                    double vis = mus >= muHi[m] ? 1 : sunVisibleAbove(eh[m], mus, sunAlpha);
                     transmittance(rad[m], mus, ts);
                     double[] jm = jn[m];
                     sr += vis * jm[0] * ts[0];

@@ -292,22 +292,27 @@ final class SunSight {
                     }
                 }
                 // That profile blurred across by each spread σ_l = sigMin·STEP^l, out to 4σ either side.
+                // The levels are independent, so they run in parallel; each level's Gaussian taps are
+                // worked out once for its three colours (the widest are a thousand taps across).
                 final double[][] prof = new double[levels * 3][];
                 final int[] off = new int[levels];
-                for (int l = 0; l < levels; l++) {
+                final int fnb = nb;
+                java.util.stream.IntStream.range(0, levels).parallel().forEach(l -> {
                     double s = sigMin * Math.pow(STEP, l);
                     int pad = (int) Math.ceil(4 * s / BIN);
                     off[l] = pad;
+                    double[] tap = new double[2 * pad + 1];
+                    for (int q = -pad; q <= pad; q++) tap[q + pad] = gauss(q * BIN, s);
                     for (int c = 0; c < 3; c++) {
-                        double[] p = new double[nb + 2 * pad];
-                        for (int j = 0; j < nb; j++) {
+                        double[] p = new double[fnb + 2 * pad];
+                        for (int j = 0; j < fnb; j++) {
                             double e = bl[3 * j + c];
                             if (!(e > 0)) continue;
-                            for (int q = -pad; q <= pad; q++) p[j + q + pad] += e * gauss(q * BIN, s) * BIN;
+                            for (int q = 0; q < tap.length; q++) p[j + q] += e * tap[q] * BIN;
                         }
                         prof[3 * l + c] = p;
                     }
-                }
+                });
                 final double ftmin = tmin, fcx = cx, fcy = cy, fReach = reach;
                 final double tExt = Math.max(-tmin, tmax);
                 boolean alongX = Math.abs(dx) >= Math.abs(dy);

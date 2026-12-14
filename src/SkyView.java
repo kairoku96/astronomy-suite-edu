@@ -1062,7 +1062,7 @@ final class SkyView {
                 g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
                 g.drawImage(src, 0, 0, w, h, null);
                 g.dispose();
-                t = new Tex(w, h, s.getRGB(0, 0, w, h, null, 0, w));
+                t = new Tex(w, h, Pixels.argb(s));
             }
         } catch (Exception ignored) { }
         textures.put(key, t);
