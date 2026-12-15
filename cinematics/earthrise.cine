@@ -1,0 +1,23 @@
+# Earthrise from lunar orbit, 110 km up, through a long lens (14° tall, about the Hasselblad
+# and 250 mm lens of Apollo 8). The spacecraft's own motion lifts Earth out from behind the
+# lunar horizon at about 3° a minute, so the clock runs two minutes over the shot. The Moon is
+# at last quarter as seen from Earth, so from here Earth is half lit. "toward sun+75" puts the eye
+# over the Moon's sunlit side but turned 75° toward the terminator, so the Sun stands about 15°
+# up and the craters below cast long shadows, and rolls the picture to keep the horizon level.
+# The sky is exposed with the sunlit ground: no stars, as in the photographs.
+#
+#   java ... -Dsss.cine=cinematics/earthrise.cine SolarSystemSimulation
+
+size 1920 1080
+fps 30
+supersample 2
+motionblur 0.5 4
+start 2025-10-13T18:00Z
+sky camera
+adapt 1.0
+
+at 0    target Earth from Moon alt 110 km rise -1.2 toward sun+75 fov 14 exposure auto
+at 4    rise 0.4  date +30s
+at 8    rise 2    date +1m
+at 12   rise 3.6  date +1m30s
+at 16   rise 5.2  date +2m

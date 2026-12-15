@@ -1,6 +1,6 @@
 # ---- Build output ----
 out/
-out2d/
+renders/
 !**/src/main/**/out/
 !**/src/test/**/out/
 

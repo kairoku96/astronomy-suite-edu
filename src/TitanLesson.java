@@ -154,9 +154,19 @@ final class TitanLesson extends LessonKit {
                 distance east or west of Saturn changes from night to night as it orbits; the
                 fainter ones are Rhea, Dione and Tethys.
 
+                Up close, Titan is a world wrapped in orange haze, thicker than Earth's air. Seen
+                against the Sun, as the step opens, the haze lights up in a ring round its limb:
+                sunlight scattered forward by the haze particles, as it was for Cassini.
+
                 > Time runs at an hour per second: you can just see Titan creep.
                 """)
                 .sky("Saturn", () -> new double[]{0, 0, 0.2})
+                // Come in on Titan against the light: the Sun slides behind it and its haze lights up.
+                .intro("""
+                        at 0    target Titan span 30 R yaw sun+140 pitch 88 exposure auto
+                        at 4    span 8 R yaw sun+168
+                        at 8.5  span 3.4 R yaw sun+180 pitch 90
+                        """)
                 .enter(() -> {
                     setup();
                     host.goToUTC(2026, 9, 22, 2, 0);
@@ -291,6 +301,10 @@ final class TitanLesson extends LessonKit {
                     + "must sample faster than twice per orbit, so at least every 7 nights or so.",
                       "A clean sine curve with a 16-day period", "A sine curve with an 8-day period",
                       "Nearly the same offset every time, so no period at all", "Random scatter")
+                .why("To trace a curve you need several points per orbit. Compare 16 nights with Titan's period: where is Titan each time you look?",
+                     "Nothing in Titan's motion or in your schedule repeats every 8 days. Compare 16 nights with Titan's period.",
+                     null,
+                     "Titan's orbit is regular, so regularly spaced looks can't give random scatter. Compare 16 nights with Titan's period.")
                 .scene((r, hud, t) -> r.ring(host.skyEnu("Titan"), 9, GREEN, 1.8f)));
 
         return new LessonStudio.LessonDef("Intermediate", "Titan Lab",

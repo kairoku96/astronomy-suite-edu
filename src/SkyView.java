@@ -306,7 +306,29 @@ final class SkyView {
      * and a little worse under a bright Moon. Narrow fields act like optical aid (+~2.5 mag
      * per 10× in field width), which lets the planets' fainter moons appear when zoomed in.
      */
-    private double limitingMagnitude() {
+    private double limitingMagnitude() { return withOptics(skyLimit()); }
+
+    /**
+     * Dark adaptation for a lesson's dusk, in seconds of the scene's clock (0, the default: none).
+     * The eye's limit follows a darkening sky this far behind, as the rods take over over several
+     * minutes; a brightening sky is followed at once (the pupil closes in a second). Only the
+     * sky's own limit adapts, not the gain of a narrow field or a telescope, so zooming in still
+     * shows fainter stars at once.
+     */
+    double darkAdaptTau = 0;
+    private double adaptedLimit = Double.NaN, adaptedAt = Double.NaN;
+
+    /** The sky's limit {@code L} at scene time {@code t} as an adapting eye has it. */
+    private double adaptLimit(double L, double t) {
+        double dt = t - adaptedAt;
+        if (!(darkAdaptTau > 0) || Double.isNaN(adaptedLimit) || !(dt >= 0) || dt > 2 * 3600 || L <= adaptedLimit) adaptedLimit = L;
+        else adaptedLimit += (L - adaptedLimit) * -Math.expm1(-dt / darkAdaptTau);
+        adaptedAt = t;
+        return adaptedLimit;
+    }
+
+    /** The faintest magnitude the sky itself allows the naked eye: twilight, an eclipse, the Moon, a lesson's light pollution. */
+    private double skyLimit() {
         double s = sunAltDeg, L;
         if (s <= -18) L = 6.3;
         else if (s <= -12) L = 6.3 - (s + 18) / 6 * 0.8;
@@ -318,6 +340,11 @@ final class SkyView {
         if (s > -6 && sunVisible < 1) L = Math.min(6.3, L - 2.5 * Math.log10(Math.max(sunVisible, 2e-3)));
         if (moonAltDeg > 0 && s < -6) L -= 1.2 * moonIllum * Math.sin(Math.toRadians(moonAltDeg));
         if (!Double.isNaN(limitOverride)) L = limitOverride;
+        return L;
+    }
+
+    /** A naked-eye limit {@code L} with the gain of the telescope, or of a narrow field standing in for optical aid. */
+    private double withOptics(double L) {
         if (!Double.isNaN(apertureMm)) return L + 5 * Math.log10(Math.max(1.0, apertureMm / 7.0));
         double optical = 2.5 * Math.log10(Math.max(1.0, 60.0 / fovDeg));
         return L + Math.min(optical, 9);
@@ -393,6 +420,8 @@ final class SkyView {
     void paint(Graphics2D g2, int w, int h) {
         double t = host.simTimeSec();
         computeFrame(t);
+        if (darkAdaptTau > 0) limitMag = withOptics(adaptLimit(skyLimit(), t));
+        else adaptedLimit = Double.NaN;
         setupProjection(w, h);
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         drawSkyBackground(g2);
@@ -964,7 +993,7 @@ final class SkyView {
         if (ringLut != null || ringLutTried) return ringLut;
         ringLutTried = true;
         try {
-            BufferedImage im = ImageIO.read(new File("assets/textures/saturn_ring.png"));
+            BufferedImage im = ImageIO.read(Assets.file("textures/saturn_ring.png"));
             if (im != null) ringLut = im.getRGB(0, im.getHeight() / 2, im.getWidth(), 1, null, 0, im.getWidth());
         } catch (Exception ignored) { }
         return ringLut;
@@ -1024,7 +1053,7 @@ final class SkyView {
         if (textures.containsKey(key)) return textures.get(key);
         Tex t = null;
         try {
-            File f = new File("assets/textures/" + key + "_diffuse.jpg");
+            File f = Assets.file("textures/" + key + "_diffuse.jpg");
             if (f.isFile()) {
                 BufferedImage src = ImageIO.read(f);
                 int w = Math.min(1024, src.getWidth()), h = Math.max(1, w / 2);
@@ -1033,7 +1062,7 @@ final class SkyView {
                 g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
                 g.drawImage(src, 0, 0, w, h, null);
                 g.dispose();
-                t = new Tex(w, h, s.getRGB(0, 0, w, h, null, 0, w));
+                t = new Tex(w, h, Pixels.argb(s));
             }
         } catch (Exception ignored) { }
         textures.put(key, t);
@@ -1569,7 +1598,7 @@ final class SkyView {
     }
 
     private static Path settingsFile() {
-        return Path.of(System.getProperty("user.home", "."), ".astronomy-suite", "sky.properties");
+        return AppSettings.file("sky.properties");
     }
 
     private void loadLocation() {
@@ -1594,7 +1623,7 @@ final class SkyView {
             p.setProperty("lon", String.valueOf(lonDeg));
             p.setProperty("name", placeName);
             p.setProperty("zone", zone.getId());
-            try (var out = Files.newBufferedWriter(f)) { p.store(out, "Astronomy Suite - Sky from Earth observer"); }
+            try (var out = Files.newBufferedWriter(f)) { p.store(out, "Orrerium - Sky from Earth observer"); }
         } catch (Exception ignored) { }
     }
 

@@ -17,7 +17,7 @@ import com.formdev.flatlaf.FlatDarkLaf;
 final class AppWindow {
     private AppWindow() {}
 
-    static final String APP_NAME = "Astronomy Suite";
+    static final String APP_NAME = "Orrerium";
 
     /** A checkbox menu item and the panel setting it mirrors, saved under {@code key} (null: not saved). */
     private record Toggle(String key, JCheckBoxMenuItem item, BooleanSupplier get, Consumer<Boolean> set) {
@@ -97,6 +97,88 @@ final class AppWindow {
         if (s.getBool("window.maximized", false)) frame.setExtendedState(Frame.MAXIMIZED_BOTH);
     }
 
+    /**
+     * The Cinema menu: play cinematic scripts live (see {@link CinemaMode}), tour the coming
+     * events, record a shot from the view (F7 adds a key, F8 plays it) and render scripts.
+     */
+    private static JMenu cinemaMenu(JFrame frame, SolarSystemSimulation panel) {
+        JMenu m = new JMenu("Cinema");
+        javax.swing.filechooser.FileNameExtensionFilter cine =
+                new javax.swing.filechooser.FileNameExtensionFilter("Cinematic scripts (*.cine)", "cine");
+
+        JMenuItem play = new JMenuItem("Play a script…");
+        play.addActionListener(_ -> {
+            JFileChooser fc = new JFileChooser(CinemaMode.workDir("cinematics"));
+            fc.setFileFilter(cine);
+            if (fc.showOpenDialog(frame) == JFileChooser.APPROVE_OPTION) panel.playScriptFile(fc.getSelectedFile());
+        });
+        m.add(play);
+        JMenuItem tour = new JMenuItem("Tour of coming events");
+        tour.setToolTipText("Eclipses, transits, oppositions, elongations and close conjunctions in the next two years, one shot each");
+        tour.addActionListener(_ -> panel.playTour());
+        m.add(tour);
+        m.addSeparator();
+
+        JMenuItem key = new JMenuItem("Record the view as a key   (F7)");
+        key.addActionListener(_ -> panel.recordCinemaKey());
+        m.add(key);
+        JMenuItem playRec = new JMenuItem("Play the recorded shot   (F8)");
+        playRec.addActionListener(_ -> panel.playRecorded());
+        m.add(playRec);
+        JMenuItem save = new JMenuItem("Save the recorded shot…");
+        save.addActionListener(_ -> {
+            String text = panel.recordedScript();
+            if (text == null) { panel.flashNotice("Record a key or two first (F7)"); return; }
+            JFileChooser fc = new JFileChooser(CinemaMode.workDir("cinematics"));
+            fc.setFileFilter(cine);
+            fc.setSelectedFile(new java.io.File("my-shot.cine"));
+            if (fc.showSaveDialog(frame) != JFileChooser.APPROVE_OPTION) return;
+            java.io.File f = fc.getSelectedFile();
+            if (!f.getName().contains(".")) f = new java.io.File(f.getPath() + ".cine");
+            try {
+                java.nio.file.Files.writeString(f.toPath(), text);
+                panel.flashNotice("Saved " + f.getName());
+            } catch (java.io.IOException e) {
+                JOptionPane.showMessageDialog(frame, "Could not save " + f + ": " + e.getMessage());
+            }
+        });
+        m.add(save);
+        JMenuItem clear = new JMenuItem("Clear the recorded keys");
+        clear.addActionListener(_ -> panel.clearRecordedKeys());
+        m.add(clear);
+        m.addSeparator();
+
+        JMenuItem render = new JMenuItem("Render a script…");
+        render.setToolTipText("Frames (and an MP4 when ffmpeg is installed), supersampled and motion-blurred, in the background");
+        render.addActionListener(_ -> {
+            JFileChooser fc = new JFileChooser(CinemaMode.workDir("cinematics"));
+            fc.setFileFilter(cine);
+            if (fc.showOpenDialog(frame) != JFileChooser.APPROVE_OPTION) return;
+            try {
+                panel.flashNotice(CinemaMode.renderFile(fc.getSelectedFile(), null, panel::repaint));
+            } catch (Exception e) {
+                JOptionPane.showMessageDialog(frame, "Could not render " + fc.getSelectedFile().getName() + ": " + e.getMessage());
+            }
+        });
+        m.add(render);
+        JMenuItem folder = new JMenuItem("Open the renders folder");
+        folder.addActionListener(_ -> {
+            try { Desktop.getDesktop().open(CinemaMode.workDir("renders")); }
+            catch (Exception e) { panel.flashNotice("Renders are in " + CinemaMode.workDir("renders")); }
+        });
+        m.add(folder);
+        // Items that need a recorded shot are greyed out without one.
+        m.addMenuListener(new javax.swing.event.MenuListener() {
+            @Override public void menuSelected(javax.swing.event.MenuEvent e) {
+                boolean any = panel.recordedKeyCount() > 0;
+                playRec.setEnabled(any); save.setEnabled(any); clear.setEnabled(any);
+            }
+            @Override public void menuDeselected(javax.swing.event.MenuEvent e) { }
+            @Override public void menuCanceled(javax.swing.event.MenuEvent e) { }
+        });
+        return m;
+    }
+
     private static void showAbout(JFrame frame) {
         String html = """
                 <html><body style='width:400px'>
@@ -118,16 +200,62 @@ final class AppWindow {
                 </body></html>""".formatted(APP_NAME, System.getProperty("java.version"),
                 AppSettings.file().getParent());
         JOptionPane.showMessageDialog(frame, html, "About " + APP_NAME,
-                JOptionPane.INFORMATION_MESSAGE, new ImageIcon(drawIcon(64)));
+                JOptionPane.INFORMATION_MESSAGE, new ImageIcon(icon(64)));
     }
 
     private static java.util.List<Image> appIcons() {
         java.util.List<Image> icons = new ArrayList<>();
-        for (int size : new int[]{16, 20, 24, 32, 40, 48, 64, 128, 256}) icons.add(drawIcon(size));
+        for (int size : new int[]{16, 20, 24, 32, 40, 48, 64, 128, 256}) icons.add(icon(size));
         return icons;
     }
 
-    /** The app icon: a ringed planet lit from the upper left, drawn at {@code s} pixels. */
+    private static BufferedImage iconMaster;
+    private static boolean iconMasterTried;
+
+    /**
+     * The app icon at {@code s} pixels: the ray-traced Saturn in {@code assets/icon/orrerium.png}
+     * (see {@link SaturnIcon}), cropped to the planet and rings so small sizes stay legible, or the
+     * drawn {@link #drawIcon} if that file is missing.
+     */
+    static synchronized BufferedImage icon(int s) {
+        if (!iconMasterTried) {
+            iconMasterTried = true;
+            try {
+                BufferedImage im = javax.imageio.ImageIO.read(Assets.file("icon/orrerium.png"));
+                if (im != null) iconMaster = cropToContent(im);
+            } catch (Exception ignored) { }
+        }
+        if (iconMaster == null) return drawIcon(s);
+        BufferedImage cur = iconMaster;
+        while (cur.getWidth() / 2 >= s) cur = scaled(cur, cur.getWidth() / 2);   // halve: no aliasing
+        return scaled(cur, s);
+    }
+
+    /** The smallest centred square holding every non-transparent pixel. */
+    private static BufferedImage cropToContent(BufferedImage im) {
+        int x0 = im.getWidth(), y0 = im.getHeight(), x1 = -1, y1 = -1;
+        for (int y = 0; y < im.getHeight(); y++) for (int x = 0; x < im.getWidth(); x++)
+            if ((im.getRGB(x, y) >>> 24) > 8) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+        if (x1 < 0) return im;
+        int side = Math.max(x1 - x0, y1 - y0) + 1, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+        BufferedImage out = new BufferedImage(side, side, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = out.createGraphics();
+        g.drawImage(im, side / 2 - cx, side / 2 - cy, null);
+        g.dispose();
+        return out;
+    }
+
+    private static BufferedImage scaled(BufferedImage im, int s) {
+        BufferedImage out = new BufferedImage(s, s, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = out.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g.drawImage(im, 0, 0, s, s, null);
+        g.dispose();
+        return out;
+    }
+
+    /** The fallback icon: a ringed planet lit from the upper left, drawn at {@code s} pixels. */
     static BufferedImage drawIcon(int s) {
         BufferedImage img = new BufferedImage(s, s, BufferedImage.TYPE_INT_ARGB);
         Graphics2D g = img.createGraphics();
@@ -155,6 +283,25 @@ final class AppWindow {
         return img;
     }
 
+    /**
+     * The hand pointer over every button, toggle, check box and drop-down in the app, including
+     * those built later (lesson pages, dialogs), so what can be clicked looks it. Menu items
+     * keep the arrow, as menus everywhere do.
+     */
+    private static void handCursorOnControls() {
+        Toolkit.getDefaultToolkit().addAWTEventListener(ev -> {
+            if (ev.getID() == java.awt.event.ContainerEvent.COMPONENT_ADDED)
+                handCursor(((java.awt.event.ContainerEvent) ev).getChild());
+        }, AWTEvent.CONTAINER_EVENT_MASK);
+    }
+
+    private static void handCursor(Component c) {
+        if ((c instanceof AbstractButton && !(c instanceof JMenuItem)) || c instanceof JComboBox) {
+            if (!c.isCursorSet()) c.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        }
+        if (c instanceof Container k && !(c instanceof JComboBox)) for (Component ch : k.getComponents()) handCursor(ch);
+    }
+
     /** Build and show the main window. */
     static void open() {
         // Modern flat dark look-and-feel for all Swing chrome (menus, dialogs,
@@ -171,10 +318,20 @@ final class AppWindow {
             FlatDarkLaf.setup();
             // Accent tuned to match the in-canvas HUD/info panels.
             UIManager.put("Component.accentColor", new Color(100, 150, 255));
+            // Buttons answer the pointer plainly: lit and outlined in the accent under it, pressed
+            // in when held, and a selected toggle (the running speed preset) in the accent.
+            UIManager.put("Button.hoverBackground", new Color(0x5B6066));
+            UIManager.put("Button.pressedBackground", new Color(0x34373A));
+            UIManager.put("Button.hoverBorderColor", new Color(100, 150, 255));
+            UIManager.put("ToggleButton.hoverBackground", new Color(0x5B6066));
+            UIManager.put("ToggleButton.pressedBackground", new Color(0x34373A));
+            UIManager.put("ToggleButton.selectedBackground", new Color(52, 92, 168));
+            UIManager.put("ToggleButton.selectedForeground", Color.WHITE);
         } catch (Throwable ignored) {
             // FlatLaf not on the classpath (or failed) -> keep default L&F
         }
 
+        handCursorOnControls();
         AppSettings settings = AppSettings.load();
         JFrame frame = new JFrame(APP_NAME);
         frame.setIconImages(appIcons());
@@ -287,14 +444,15 @@ final class AppWindow {
                 () -> panel.showClouds, v -> panel.showClouds = v));
         viewMenu.add(toggle(toggles, panel, "view.nightLights", "Earth night lights", KeyEvent.VK_I,
                 () -> panel.showNightLights, v -> panel.showNightLights = v));
-        // -Dsss.gpu on the command line wins over the saved choice.
-        viewMenu.add(toggle(toggles, panel, System.getProperty("sss.gpu") == null ? "view.gpu" : null,
-                "GPU sphere shader", KeyEvent.VK_G,
+        // -Dsss.cpu on the command line wins over the saved choice. (A new key: the old
+        // "view.gpu" saved the former default, off.)
+        viewMenu.add(toggle(toggles, panel, System.getProperty("sss.cpu") == null ? "view.gpuRender" : null,
+                "GPU rendering", KeyEvent.VK_G,
                 () -> panel.gpuSpheres, v -> {
-                    if (v) {
-                        GLSphereRenderer r = panel.gpuRenderer();
-                        v = r != null && r.isAvailable();      // no GPU available: keep CPU path
-                    }
+                    // Refuse only a GPU already found missing. Making the GL context here would
+                    // hold up the window while the saved settings are applied; the first frame
+                    // makes it instead, and drops to the CPU path if there is none.
+                    if (v && panel.gpuKnownUnavailable()) v = false;
                     panel.gpuSpheres = v;
                 }));
         viewMenu.addSeparator();
@@ -371,11 +529,14 @@ final class AppWindow {
                 frame,
                 """
                         Controls:
-                        - Mouse wheel: Zoom in/out
+                        - Mouse wheel / + -: Fly the camera in/out
+                          (nearer a body, it slows as the surface comes up)
+                        - Drag: Orbit the view (flick to let it coast)
+                        - [ ]: Tilt   , .: Turn   \\: Back to top-down
                         - Ctrl + wheel: Change time speed
                         - Click planet: Follow/unfollow
                         - Click moon (while following planet): Follow/unfollow moon
-                        - Z: Toggle auto-zoom
+                        - Z: Toggle auto-zoom (scrolling takes over from it)
                         - X: Cycle zoom mode (Planet/Orbit/Manual)
                         - O: Toggle planet orbits
                         - R: Toggle Saturn rings
@@ -392,6 +553,20 @@ final class AppWindow {
                         - T: True / apparent positions (light-time from Earth)
                         - H: Hide/show all UI (menu, search, sidebar)
                         - K: Sky from Earth (planetarium) on / off
+                        - F7: Record the view as a key of a shot
+                        - F8: Play the recorded shot in the cinema
+
+                        In a lesson:
+                        - → / N: next step   ← : back   Esc: leave
+                        - F5: present it to a class (subtitles, steps
+                          on a timer; Space pauses, Esc stops)
+                        - Any key or click cuts a step's opening shot short
+
+                        Cinema (Cinema menu):
+                        - Space / click: play / pause   - drag the bar: scrub
+                        - ← →: 1 s (Shift: one frame)   - Home / End
+                        - N / PgUp: next / previous shot   - L: loop
+                        - H: hide the player   - R: render   - Esc: leave
 
                         Sky from Earth:
                         - Drag: look around   - Wheel / + -: zoom
@@ -461,15 +636,25 @@ final class AppWindow {
         menuBar.add(objectsMenu);
         menuBar.add(viewMenu);
         menuBar.add(missionsMenu);
+        menuBar.add(cinemaMenu(frame, panel));
 
         // Education menu: lessons (run inside this window), plus the orbit overlays for the live sim
         panel.lessonStudio = new LessonStudio(panel, panel.new LessonHost(), panel::onLessonActiveChanged);
         panel.lessonStudio.setVisible(false);
+        panel.lessonStudio.askTutor = ask -> AiAssistant.showAiChat(frame, panel, ask);
         JMenu educationMenu = new JMenu("Education");
         JMenuItem studioItem = new JMenuItem("Lessons...");
         studioItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_L, InputEvent.CTRL_DOWN_MASK));
         studioItem.addActionListener(_ -> panel.lessonStudio.showPicker());
         educationMenu.add(studioItem);
+        // (F5 itself is handled with the lesson keys; a menu accelerator would toggle it twice.)
+        JMenuItem presentItem = new JMenuItem("Present the Lesson to a Class     F5");
+        presentItem.setToolTipText("The view takes the whole window, the narration runs as subtitles and the steps go on by themselves");
+        presentItem.addActionListener(_ -> {
+            if (panel.lessonActive()) panel.lessonStudio.setPresenting(!panel.lessonStudio.presenting());
+            else panel.flashNotice("Start a lesson first, then present it (F5)");
+        });
+        educationMenu.add(presentItem);
         // The course bundle the picker opens on: -Dsss.course, else the one used last.
         if (System.getProperty("sss.course") == null)
             panel.lessonStudio.setCourse(LessonStudio.courseIndex(settings.get("lessons.course", "AST221")));
@@ -503,7 +688,7 @@ final class AppWindow {
 
         menuBar.add(educationMenu);
         menuBar.add(helpMenu);
-        int[] mnemonics = {KeyEvent.VK_S, KeyEvent.VK_O, KeyEvent.VK_V, KeyEvent.VK_M, KeyEvent.VK_E, KeyEvent.VK_H};
+        int[] mnemonics = {KeyEvent.VK_S, KeyEvent.VK_O, KeyEvent.VK_V, KeyEvent.VK_M, KeyEvent.VK_C, KeyEvent.VK_E, KeyEvent.VK_H};
         for (int i = 0; i < menuBar.getMenuCount(); i++) {
             JMenu menu = menuBar.getMenu(i);
             menu.setMnemonic(mnemonics[i]);
@@ -761,35 +946,37 @@ final class AppWindow {
         timeGbc.fill = GridBagConstraints.HORIZONTAL;
         timeControlsPanel.add(panel.timeScaleSlider, timeGbc);
 
-        JPanel presetGrid = new JPanel(new GridLayout(2, 3, 4, 4));
+        // Speed presets: the one the clock is running at stays highlighted, so a click visibly
+        // takes, and the highlight follows the speed however it was set (slider, keys, lessons).
+        JPanel presetGrid = new JPanel(new GridLayout(3, 3, 4, 4));
         presetGrid.setOpaque(false);
-        JButton oneSecondBtn = new JButton("1 s/s");
-        oneSecondBtn.addActionListener(_ -> panel.setTimeScaleAndSync(SolarSystemSimulation.TIME_SCALE_MIN));
-        JButton oneMinuteBtn = new JButton("1 min/s");
-        oneMinuteBtn.addActionListener(_ -> panel.setTimeScaleAndSync(60.0));
-        JButton oneHourBtn = new JButton("1 hr/s");
-        oneHourBtn.addActionListener(_ -> panel.setTimeScaleAndSync(3600.0));
-        JButton dayBtn = new JButton("1 day/s");
-        dayBtn.addActionListener(_ -> panel.setTimeScaleAndSync(SolarSystemSimulation.DAY));
-        JButton weekBtn = new JButton("1 week/s");
-        weekBtn.addActionListener(_ -> panel.setTimeScaleAndSync(7 * SolarSystemSimulation.DAY));
-        JButton monthBtn = new JButton("1 month/s");
-        monthBtn.addActionListener(_ -> panel.setTimeScaleAndSync(30 * SolarSystemSimulation.DAY));
-        JButton threeMonthBtn = new JButton("3 months/s");
-        threeMonthBtn.addActionListener(_ -> panel.setTimeScaleAndSync(90 * SolarSystemSimulation.DAY));
-        JButton yearBtn = new JButton("1 year/s");
-        yearBtn.addActionListener(_ -> panel.setTimeScaleAndSync(SolarSystemSimulation.YEAR));
-        JButton decadeBtn = new JButton("10 years/s");
-        decadeBtn.addActionListener(_ -> panel.setTimeScaleAndSync(10 * SolarSystemSimulation.YEAR));
-        presetGrid.add(oneSecondBtn);
-        presetGrid.add(oneMinuteBtn);
-        presetGrid.add(oneHourBtn);
-        presetGrid.add(dayBtn);
-        presetGrid.add(weekBtn);
-        presetGrid.add(monthBtn);
-        presetGrid.add(threeMonthBtn);
-        presetGrid.add(yearBtn);
-        presetGrid.add(decadeBtn);
+        String[] presetNames = {"1 s/s", "1 min/s", "1 hr/s", "1 day/s", "1 week/s", "1 month/s",
+                "3 months/s", "1 year/s", "10 years/s"};
+        double[] presetScales = {SolarSystemSimulation.TIME_SCALE_MIN, 60.0, 3600.0, SolarSystemSimulation.DAY,
+                7 * SolarSystemSimulation.DAY, 30 * SolarSystemSimulation.DAY, 90 * SolarSystemSimulation.DAY,
+                SolarSystemSimulation.YEAR, 10 * SolarSystemSimulation.YEAR};
+        ButtonGroup presetGroup = new ButtonGroup();
+        JToggleButton[] presets = new JToggleButton[presetNames.length];
+        for (int i = 0; i < presets.length; i++) {
+            double scale = presetScales[i];
+            JToggleButton b = new JToggleButton(presetNames[i]);
+            b.setFocusable(false);                       // keys stay with the view
+            b.addActionListener(_ -> panel.setTimeScaleAndSync(scale));
+            presetGroup.add(b);
+            presetGrid.add(b);
+            presets[i] = b;
+        }
+        Runnable syncPresets = () -> {
+            for (int i = 0; i < presets.length; i++) {
+                if (Math.abs(panel.timeScale - presetScales[i]) <= 1e-9 * presetScales[i]) {
+                    if (!presets[i].isSelected()) presets[i].setSelected(true);
+                    return;
+                }
+            }
+            presetGroup.clearSelection();
+        };
+        syncPresets.run();
+        new javax.swing.Timer(150, _ -> syncPresets.run()).start();
         timeGbc = new GridBagConstraints();
         timeGbc.gridx = 0; timeGbc.gridy = 1;
         timeGbc.gridwidth = 2;

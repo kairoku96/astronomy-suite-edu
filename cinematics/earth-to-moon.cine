@@ -1,0 +1,18 @@
+# From low over Earth's day side, a pull back, a quick pan across 380 000 km of space to the
+# Moon, and in to its terminator. The clock runs three hours over the shot, so Earth turns,
+# its clouds move and the Moon's shadows shift.
+#
+#   java ... -Dsss.cine=cinematics/earth-to-moon.cine SolarSystemSimulation
+
+size 1920 1080
+fps 30
+supersample 2
+motionblur 0.5 4
+start 2025-10-01T09:00Z
+
+at 0    target Earth span 2.4 R yaw sun+70 pitch 70 exposure 0
+at 6    span 6 R yaw sun+100 pitch 80
+at 8    span 7 R yaw sun+105
+at 11   target Moon span 6 R yaw sun+80 pitch 82
+at 16   span 2.8 R yaw sun+75
+at 20   span 2.5 R yaw sun+70 date +3h

@@ -4,6 +4,7 @@ import javax.swing.tree.*;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.geom.AffineTransform;
+import java.awt.geom.Area;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.Point2D;
@@ -105,6 +106,12 @@ public class SolarSystemSimulation extends JPanel
      */
     private double viewYawRad = 0.0;
     private double viewCosY = 1.0, viewSinY = 0.0;
+    /**
+     * Roll: the picture turned about the view axis (radians; a cinematic's bank, 0 otherwise).
+     * Screen (right, down) becomes (x·cos + d·sin, −x·sin + d·cos). Every place that turns world
+     * directions into the view applies it, only when it isn't zero.
+     */
+    private double viewRollRad = 0.0, viewCosR = 1.0, viewSinR = 0.0;
     /** Interactive launches start slightly oblique so the scene reads as 3-D; press \ for top-down. */
     private static final double DEFAULT_VIEW_PITCH_DEG = 24.0;
 
@@ -205,15 +212,20 @@ public class SolarSystemSimulation extends JPanel
                 timeScale, simulationPaused, simTimeSec, camX, camY, camZ, currentZoom, targetZoom,
                 autoZoomEnabled, zoomMode, followingPlanet, followingMoon, cameraFocusIndex, cameraFocusMoon,
                 selectedPlanet, selectedMoon, viewPitchRad, viewYawRad, showSunInfo,
-                skyViewActive, skyView().snapshot()};
+                skyViewActive, skyView().snapshot(), apparentPositions};
             if (earthExplorerActive) exitEarthExplorer();
             showPerihelionAphelion = showVelocityVectors = showVelocityComparison = showKeplersLaw = false;
             showOnlySelected = false;
             showSunInfo = false;
+            if (apparentPositions) { apparentPositions = false; updateEphemeris(); }   // lessons draw where things are now, not light-time
             barycentricFrame = false;
             simulationPaused = false;
             computeBarycenter();
         } else if (lessonSaved != null) {
+            cutShot();
+            glideTarget = Double.NaN;
+            setLessonExposure(0, 0);
+            skyView().darkAdaptTau = 0;
             Object[] s = lessonSaved;
             int k = 0;
             System.arraycopy((boolean[]) s[k++], 0, planetVisible, 0, planetVisible.length);
@@ -236,10 +248,13 @@ public class SolarSystemSimulation extends JPanel
             showSunInfo = (Boolean) s[k++];
             skyViewActive = (Boolean) s[k++];
             skyView().restore((Object[]) s[k++]);
+            apparentPositions = (Boolean) s[k++];
+            updateEphemeris();
             moonCamX = camX; moonCamY = camY;
             cameraIsApproaching = moonCameraIsApproaching = false;
             lessonSaved = null;
             lessonAimGoal = null;
+            lessonFlight = lessonSkyFlight = null;
             lessonAimBody = null;
             lessonSkyGoal = null;
             lessonSkyTrack = null;
@@ -256,30 +271,159 @@ public class SolarSystemSimulation extends JPanel
         repaint();
     }
 
-    /** Ease the lesson camera toward its goal (called each frame while nothing is followed). */
+    /** The lesson camera's timed move to a new framing, or null once it has arrived (then it just tracks). */
+    private ZoomPath lessonFlight;
+    /** The view the move started from and the goal it is flying to: {cx, cy, cz, radius m, pitch°, yaw°}. */
+    private double[] lessonFlightFrom, lessonFlightTo;
+    /** The body the move's centres are measured from (null = the world). */
+    private String lessonFlightBody;
+    /** A new goal arrived: decide on the next frame whether it needs a move or just tracking. */
+    private boolean lessonRetarget;
+
+    /**
+     * True when two lesson views {centre…, radius, angles…} are too far apart to simply ease
+     * between: the centre moves more than a fraction of the view, the zoom changes by more than
+     * ~30%, or the angles turn by more than a few degrees.
+     */
+    private static boolean viewsApart(double[] a, double[] b, int nCentre) {
+        double d2 = 0;
+        for (int c = 0; c < nCentre; c++) d2 += (b[c] - a[c]) * (b[c] - a[c]);
+        double r = Math.min(a[nCentre], b[nCentre]);
+        if (Math.sqrt(d2) > 0.15 * r || Math.abs(Math.log(b[nCentre] / a[nCentre])) > 0.25) return true;
+        for (int c = nCentre + 1; c < a.length; c++)
+            if (Math.abs(Math.IEEEremainder(b[c] - a[c], 360)) > 8) return true;
+        return false;
+    }
+
+    /**
+     * Move the lesson camera toward its goal. A new framing is flown to on a {@link ZoomPath}
+     * (about a second at any scale); after that, and for small goal changes such as a slider
+     * moving the subject, the view eases toward the goal with the pan measured in view widths,
+     * so a zoom-in never leaves the subject sliding across the screen.
+     */
     private void steerLessonCamera(double dtReal) {
         double[] g = lessonAimGoal;
-        double k = 1 - Math.exp(-3.0 * dtReal);
-        double zoomGoal = 0.40 * Math.max(1, Math.min(getWidth(), getHeight())) / (g[2] * METERS_TO_PIXELS);
-        lessonCamOffZ += ((g.length > 5 ? g[5] : 0) - lessonCamOffZ) * k;     // height of the centre (above the body)
-        if (lessonAimBody != null) {
-            // Centred on a moving body: ease only the offset from it, so the camera keeps up
-            // with the body however fast the clock runs.
-            double[] b = lessonBodyWorld(lessonAimBody);
-            lessonCamOffX += (g[0] - lessonCamOffX) * k;
-            lessonCamOffY += (g[1] - lessonCamOffY) * k;
+        double[] b = lessonAimBody != null ? lessonBodyWorld(lessonAimBody) : null;
+        double minDim = Math.max(1, Math.min(getWidth(), getHeight()));
+        // Centred on a moving body, the centre is the offset from it, so the camera keeps up
+        // with the body however fast the clock runs.
+        double[] cur = {b != null ? lessonCamOffX : camX, b != null ? lessonCamOffY : camY, lessonCamOffZ,
+                0.40 * minDim / (currentZoom * METERS_TO_PIXELS), Math.toDegrees(viewPitchRad), Math.toDegrees(viewYawRad)};
+        double yaw = g[4];
+        if (g.length > 6 && g[6] != 0) {
+            // A bearing from the Sun (sun+φ, as in the scripts), seen from the followed body or the
+            // goal's centre: the lighting on the subject holds whatever the date.
+            double[] q = b != null ? b : new double[]{g[0], g[1], g.length > 5 ? g[5] : 0};
+            yaw = 90 - Math.toDegrees(Math.atan2(sunBarycenterY - q[1], sunBarycenterX - q[0])) - g[4];
+        }
+        double[] goal = {g[0], g[1], g.length > 5 ? g[5] : 0, g[2], Math.max(0, Math.min(Math.toDegrees(MAX_PITCH_RAD), g[3])), yaw};
+        if (lessonRetarget) {
+            lessonRetarget = false;
+            boolean flyingThere = lessonFlight != null && java.util.Objects.equals(lessonFlightBody, lessonAimBody)
+                    && !viewsApart(lessonFlightTo, goal, 3);
+            if (!flyingThere && viewsApart(cur, goal, 3)) {
+                double dist = Math.sqrt(Math.pow(goal[0] - cur[0], 2) + Math.pow(goal[1] - cur[1], 2) + Math.pow(goal[2] - cur[2], 2));
+                lessonFlight = new ZoomPath(dist, cur[3], goal[3]);
+                lessonFlightFrom = cur;
+                lessonFlightTo = goal;
+                lessonFlightBody = lessonAimBody;
+            } else if (!flyingThere) lessonFlight = null;
+        }
+        double[] next = new double[6];
+        if (lessonFlight != null) {
+            boolean done = lessonFlight.advance(dtReal);
+            double p = lessonFlight.pan(), f = lessonFlight.ease();
+            double[] a = lessonFlightFrom, z = lessonFlightTo;
+            for (int c = 0; c < 3; c++) next[c] = a[c] + (z[c] - a[c]) * p;
+            next[3] = lessonFlight.width();
+            next[4] = a[4] + (z[4] - a[4]) * f;
+            next[5] = a[5] + Math.IEEEremainder(z[5] - a[5], 360) * f;
+            if (done) lessonFlight = null;
+        } else {
+            double k = 1 - Math.exp(-5.0 * dtReal);
+            next[3] = Math.exp(Math.log(cur[3]) + Math.log(goal[3] / cur[3]) * k);
+            double keep = (1 - k) * Math.min(1, next[3] / cur[3]);      // the same share of the view each frame
+            for (int c = 0; c < 3; c++) next[c] = goal[c] + (cur[c] - goal[c]) * keep;
+            next[4] = cur[4] + (goal[4] - cur[4]) * k;
+            next[5] = cur[5] + Math.IEEEremainder(goal[5] - cur[5], 360) * k;
+        }
+        lessonCamOffZ = next[2];                                       // height of the centre (above the body)
+        if (b != null) {
+            lessonCamOffX = next[0];
+            lessonCamOffY = next[1];
             camX = b[0] + lessonCamOffX;
             camY = b[1] + lessonCamOffY;
         } else {
-            camX += (g[0] - camX) * k;
-            camY += (g[1] - camY) * k;
+            camX = next[0];
+            camY = next[1];
         }
         moonCamX = camX; moonCamY = camY;
-        currentZoom = Math.exp(Math.log(currentZoom) + (Math.log(zoomGoal) - Math.log(currentZoom)) * k);
+        currentZoom = 0.40 * minDim / (next[3] * METERS_TO_PIXELS);
         targetZoom = currentZoom;
-        setViewPitch(viewPitchRad + (Math.toRadians(g[3]) - viewPitchRad) * k);
-        double dy = Math.IEEEremainder(Math.toRadians(g[4]) - viewYawRad, 2 * Math.PI);
-        setViewYaw(viewYawRad + dy * k);
+        setViewPitch(Math.toRadians(next[4]));
+        setViewYaw(Math.toRadians(next[5]));
+    }
+
+    /**
+     * Debug (-Dsss.aligncheck): for every 3-D step of the course, turn the camera through yaw 0–330°
+     * and pitch 0–180° in 30° steps, and measure how far (px) the lessons' overlay puts each visible
+     * planet, moon and orbit ring from where the sim itself draws them. Prints the worst gap per
+     * step; returns how many steps exceed half a pixel. {@code apparent} turns the light-time view
+     * on first, as if the user had pressed T before starting.
+     */
+    int alignCheck(boolean apparent) {
+        LessonHost h = new LessonHost();
+        double[] o = new double[4];
+        int bad = 0;
+        for (int li = 0; li < lessonStudio.lessonCount(); li++) {
+            if (apparent && li == 0) { apparentPositions = true; updateEphemeris(); }   // the user pressed T before starting
+            lessonStudio.startLesson(li);
+            for (int k = 0; k < lessonStudio.stepCount(); k++) {
+                lessonStudio.goStep(k);
+                cutShot();                                               // no intro: the step's own framing
+                for (int fr = 0; fr < 60; fr++) advanceFrame(1 / 30.0);
+                if (lessonStudio.skyStep()) continue;
+                double worst = 0;
+                String worstWhat = "";
+                lessonSteer = false;                                     // hold the angles we set
+                for (int yaw = 0; yaw < 360; yaw += 30)
+                    for (int pitch = 0; pitch <= 180; pitch += 30) {
+                        setViewYaw(Math.toRadians(yaw));
+                        setViewPitch(Math.toRadians(pitch));
+                        for (int i = 0; i < NAMES.length; i++) {
+                            if (!planetVisible[i]) continue;
+                            double wx = planetX[i] + sunBarycenterX, wy = planetY[i] + sunBarycenterY, wz = planetZ[i];
+                            double[] st = h.stateAt(NAMES[i], simTimeSec);
+                            if (inFront(wx, wy, wz) && h.project(st[0], st[1], st[2], o)) {
+                                double d = Math.hypot(o[0] - projX(wx, wy, wz), o[1] - projY(wx, wy, wz));
+                                if (d > worst) { worst = d; worstWhat = NAMES[i] + String.format(" at yaw %d pitch %d, %.0f km apart in 3-D, t=%.0f vs ephem", yaw, pitch,
+                                        Math.hypot(Math.hypot(st[0] + sunBarycenterX - wx, st[1] + sunBarycenterY - wy), st[2] - wz) / 1e3, simTimeSec); }
+                            }
+                            // The orbit ring a lesson draws (planetOrbit) against the ring the sim draws.
+                            double[] ring = planetOrbitPoint(i, oscEanom[i] + 1.0), lr = h.planetOrbit(i, oscEanom[i] + 1.0);
+                            if (inFront(ring[0] + sunBarycenterX, ring[1] + sunBarycenterY, ring[2]) && h.project(lr[0], lr[1], lr[2], o)) {
+                                double d = Math.hypot(o[0] - projX(ring[0] + sunBarycenterX, ring[1] + sunBarycenterY, ring[2]),
+                                                      o[1] - projY(ring[0] + sunBarycenterX, ring[1] + sunBarycenterY, ring[2]));
+                                if (d > worst) { worst = d; worstWhat = NAMES[i] + "'s orbit ring" + String.format(" at yaw %d pitch %d", yaw, pitch); }
+                            }
+                            for (int m = 0; m < MOON_NAMES[i].length; m++) {
+                                double[] rel = moonRelPos(i, m);
+                                double mx = wx + rel[0], my = wy + rel[1], mz = wz + rel[2];
+                                double[] ms = h.stateAt(MOON_NAMES[i][m], simTimeSec);
+                                if (inFront(mx, my, mz) && h.project(ms[0], ms[1], ms[2], o)) {
+                                    double d = Math.hypot(o[0] - projX(mx, my, mz), o[1] - projY(mx, my, mz));
+                                    if (d > worst) { worst = d; worstWhat = MOON_NAMES[i][m] + String.format(" at yaw %d pitch %d", yaw, pitch); }
+                                }
+                            }
+                        }
+                    }
+                if (worst > 0.5) bad++;
+                System.out.printf("%-6s %7.2f px  %s%s%n", worst > 0.5 ? "OFF" : "ok", worst, lessonStudio.where(),
+                        worst > 0.5 ? "   (worst: " + worstWhat + ")" : "");
+            }
+        }
+        System.out.println(bad + " step(s) misaligned by more than 0.5 px");
+        return bad;
     }
 
     /** The simulation as seen by the lessons (see {@link LessonStudio.Host}). */
@@ -314,7 +458,8 @@ public class SolarSystemSimulation extends JPanel
             lessonAimGoal = goal.clone();
             if (lessonAimBody != null) lessonCamOffZ = camZ;   // continue smoothly from the followed body's height
             lessonAimBody = null;
-            lessonSteer = true;
+            if (!lessonSteer) lessonFlight = null;              // the user moved the view: start afresh from there
+            lessonSteer = lessonRetarget = true;
         }
         public double sunRadiusM() { return SUN_RADIUS_M; }
 
@@ -353,7 +498,7 @@ public class SolarSystemSimulation extends JPanel
         public double[] sunDisc() {
             double sx = sunBarycenterX, sy = sunBarycenterY;
             if (!inFront(sx, sy, 0)) return null;
-            return new double[]{projX(sx, sy, 0), projY(sx, sy, 0), SUN_RADIUS_M * perspScaleAt(sx, sy, 0),
+            return new double[]{projX(sx, sy, 0), projY(sx, sy, 0), discRadiusPx(SUN_RADIUS_M, sx, sy, 0),
                                 cameraDistanceMeters() - viewDepth(sx, sy, 0)};
         }
 
@@ -428,7 +573,8 @@ public class SolarSystemSimulation extends JPanel
         public void skyAim(double[] azAltFov) { skyAim(azAltFov, null); }
         public void skyAim(double[] goal, String track) {
             if (track == null || !track.equals(lessonSkyTrack)) lessonSkyTrackPrev = null;
-            lessonSkyGoal = goal.clone(); lessonSkyTrack = track; lessonSteer = true;
+            if (!lessonSteer || !java.util.Objects.equals(track, lessonSkyTrack)) lessonSkyFlight = null;
+            lessonSkyGoal = goal.clone(); lessonSkyTrack = track; lessonSteer = lessonSkyRetarget = true;
         }
         public void skyLayers(boolean altAzGrid, boolean eqGrid, boolean constellations, boolean ground) {
             SkyView sv = skyView();
@@ -460,6 +606,17 @@ public class SolarSystemSimulation extends JPanel
         public void goToUTC(int y, int mo, int d, int h, int mi) {
             SolarSystemSimulation.this.goToDate(java.time.LocalDateTime.of(y, mo, d, h, mi));
         }
+
+        // ---- cinematic steps ----
+        public boolean playIntro(String script, java.util.function.Consumer<Boolean> done) {
+            return playShot(script, "intro", null, null, done);
+        }
+        public void cutIntro() { cutShot(); }
+        public void glideTo(double simSec, double seconds) { SolarSystemSimulation.this.glideTo(simSec, seconds); }
+        public boolean gliding() { return SolarSystemSimulation.this.gliding(); }
+        public void exposure(double ev, double auto) { setLessonExposure(ev, auto); }
+        public double exposureEv() { return restEv(); }
+        public void skyDarkAdapt(double tauSec) { skyView().darkAdaptTau = tauSec; }
     }
 
     /** Body a lesson's camera goal is centred on (its centre moves with it), or null. */
@@ -496,21 +653,73 @@ public class SolarSystemSimulation extends JPanel
     /** Body the lesson's sky view tracks, like a telescope's drive (the goal is then an offset from it), or null. */
     private String lessonSkyTrack;
 
+    /** The sky view's timed move to a new goal, or null once it has arrived. */
+    private ZoomPath lessonSkyFlight;
+    /** Where the sky move started, {azimuth°, altitude°, field°}, measured from the tracked body like the goal. */
+    private double[] lessonSkyFrom, lessonSkyTo;
+    private boolean lessonSkyRetarget;
+
+    /** Unit east-north-up vector of an {azimuth°, altitude°} direction. */
+    private static double[] enu(double azDeg, double altDeg) {
+        double az = Math.toRadians(azDeg), alt = Math.toRadians(altDeg);
+        return new double[]{Math.cos(alt) * Math.sin(az), Math.cos(alt) * Math.cos(az), Math.sin(alt)};
+    }
+    /** Angle (degrees) between two {azimuth°, altitude°} directions. */
+    private static double skyAngle(double[] a, double[] b) {
+        double[] p = enu(a[0], a[1]), q = enu(b[0], b[1]);
+        double c = p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+        double[] x = {p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]};
+        return Math.toDegrees(Math.atan2(Math.sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]), c));
+    }
+
     /**
-     * Ease the sky view toward the lesson's goal. A tracked body is followed like a telescope's
-     * clock drive: once the view has swung onto it, it stays locked on however fast the sky turns.
+     * Move the sky view toward the lesson's goal: a new goal is flown to on a {@link ZoomPath}
+     * along the great circle (widening the field first when the target is far outside it), then
+     * small changes are eased with the pan measured in fields of view. A tracked body is followed
+     * like a telescope's clock drive: once the view has swung onto it, it stays locked on however
+     * fast the sky turns.
      */
     private void steerLessonSky(double dtReal) {
         SkyView sv = skyView();
-        double[] cur = sv.view(), g = lessonSkyGoal.clone();
+        double[] cur = sv.view();
+        double baz = 0, balt = 0;
         if (lessonSkyTrack != null) {
             double[] b = sv.bodyInfo(lessonSkyTrack, simTimeSec);
-            if (b != null) { g[0] += b[1]; g[1] += b[0]; }
+            if (b != null) { baz = b[1]; balt = b[0]; }
         }
-        double k = 1 - Math.exp(-3.0 * dtReal);
-        double daz = Math.IEEEremainder(g[0] - cur[0], 360), dalt = g[1] - cur[1];
-        sv.look(cur[0] + daz * k, cur[1] + dalt * k);
-        sv.setFov(Math.exp(Math.log(cur[2]) + (Math.log(g[2]) - Math.log(cur[2])) * k));
+        double[] goal = {lessonSkyGoal[0] + baz, lessonSkyGoal[1] + balt, Math.max(0.02, Math.min(200, lessonSkyGoal[2]))};
+        if (lessonSkyRetarget) {
+            lessonSkyRetarget = false;
+            double[] flyingTo = lessonSkyFlight == null ? null : new double[]{lessonSkyTo[0] + baz, lessonSkyTo[1] + balt, lessonSkyTo[2]};
+            boolean flyingThere = flyingTo != null && skyAngle(flyingTo, goal) < 0.15 * goal[2]
+                    && Math.abs(Math.log(goal[2] / flyingTo[2])) < 0.25;
+            if (!flyingThere && (skyAngle(cur, goal) > 0.15 * Math.min(cur[2], goal[2]) || Math.abs(Math.log(goal[2] / cur[2])) > 0.25)) {
+                lessonSkyFlight = new ZoomPath(skyAngle(cur, goal), cur[2], goal[2]);
+                lessonSkyFrom = new double[]{cur[0] - baz, cur[1] - balt, cur[2]};
+                lessonSkyTo = new double[]{goal[0] - baz, goal[1] - balt, goal[2]};
+            } else if (!flyingThere) lessonSkyFlight = null;
+        }
+        if (lessonSkyFlight != null) {
+            boolean done = lessonSkyFlight.advance(dtReal);
+            double p = lessonSkyFlight.pan();
+            // Slerp between the two ends, both carried along with the tracked body.
+            double[] a = enu(lessonSkyFrom[0] + baz, lessonSkyFrom[1] + balt), z = enu(lessonSkyTo[0] + baz, lessonSkyTo[1] + balt);
+            double th = Math.toRadians(skyAngle(new double[]{lessonSkyFrom[0] + baz, lessonSkyFrom[1] + balt},
+                    new double[]{lessonSkyTo[0] + baz, lessonSkyTo[1] + balt}));
+            double wa = th < 1e-9 ? 1 - p : Math.sin((1 - p) * th) / Math.sin(th), wz = th < 1e-9 ? p : Math.sin(p * th) / Math.sin(th);
+            double[] d = {wa * a[0] + wz * z[0], wa * a[1] + wz * z[1], wa * a[2] + wz * z[2]};
+            double alt = Math.toDegrees(Math.atan2(d[2], Math.hypot(d[0], d[1])));
+            double az = Math.hypot(d[0], d[1]) < 1e-12 ? cur[0] : Math.toDegrees(Math.atan2(d[0], d[1]));
+            sv.look(az, alt);
+            sv.setFov(lessonSkyFlight.width());
+            if (done) lessonSkyFlight = null;
+            return;
+        }
+        double k = 1 - Math.exp(-5.0 * dtReal);
+        double fov = Math.exp(Math.log(cur[2]) + Math.log(goal[2] / cur[2]) * k);
+        double keep = (1 - k) * Math.min(1, fov / cur[2]);        // the same share of the field each frame
+        sv.look(goal[0] - Math.IEEEremainder(goal[0] - cur[0], 360) * keep, goal[1] - (goal[1] - cur[1]) * keep);
+        sv.setFov(fov);
     }
 
     /** The tracked body's {altitude°, azimuth°} last frame, for the clock drive. */
@@ -560,6 +769,10 @@ public class SolarSystemSimulation extends JPanel
         return null;
     }
 
+    /** A mission's glide back from an event's shot: its progress (1 = none), the view's offset from the craft and zoom when it began. */
+    private double blendT = 1, blendZoom;
+    private double[] blendOff;
+
     /** The simulation as seen by the mission player. */
     final class MissionHost implements MissionPlayer.Host {
         public double simTime() { return simTimeSec; }
@@ -582,11 +795,28 @@ public class SolarSystemSimulation extends JPanel
             cameraFocusIndex = cameraFocusMoon = -1;
             cameraIsApproaching = moonCameraIsApproaching = false;
             autoZoomEnabled = false;
+            double zoom = radius > 0 ? 0.40 * Math.max(1, Math.min(getWidth(), getHeight())) / (radius * METERS_TO_PIXELS) : currentZoom;
+            if (blendT < 1) {
+                // Back from an event's shot: glide from where it left the view onto the craft.
+                if (blendOff == null) blendOff = new double[]{camX - wx, camY - wy, camZ - wz};
+                blendT = Math.min(1, blendT + dtReal / 1.6);
+                double e = LessonStudio.smooth(blendT), k = 1 - e;
+                wx += blendOff[0] * k; wy += blendOff[1] * k; wz += blendOff[2] * k;
+                zoom = Math.exp(Math.log(blendZoom) + Math.log(zoom / blendZoom) * e);
+            }
             camX = moonCamX = wx; camY = moonCamY = wy; camZ = wz;
-            if (radius > 0) {
-                currentZoom = 0.40 * Math.max(1, Math.min(getWidth(), getHeight())) / (radius * METERS_TO_PIXELS);
+            if (radius > 0 || blendT < 1) {
+                currentZoom = zoom;
                 targetZoom = currentZoom;
             }
+        }
+        public boolean playShot(String script, double start, String title, String subtitle, Runnable done) {
+            return SolarSystemSimulation.this.playShot(script, "event", start, title, subtitle, completed -> {
+                blendT = 0;
+                blendOff = null;
+                blendZoom = currentZoom;
+                done.run();
+            });
         }
         public void ensureVisible(String... bodies) {
             for (String b : bodies) for (int i = 0; i < NAMES.length; i++) if (NAMES[i].equals(b)) planetVisible[i] = true;
@@ -735,7 +965,7 @@ public class SolarSystemSimulation extends JPanel
     /** Zoom: 1.0 ≈ whole globe fits the frame; grows without bound as you zoom in. */
     private double geZoom = 1.0, geTargetZoom = 1.0;
     /** Entry/exit zoom: zooming back out past this leaves the explorer for the solar view. */
-    private static final double GE_MIN_ZOOM = 0.80;
+    private static final double GE_MIN_ZOOM = 0.50;
     /** Deep enough for street level once satellite tiles kick in (bounded only by over-zoom blur). */
     private static final double GE_MAX_ZOOM = 5.0e5;
     /** Cross-fade band (in geZoom) from the local-texture globe to the streamed satellite tiles.
@@ -871,33 +1101,6 @@ public class SolarSystemSimulation extends JPanel
             4.697e5, 8.16e5, 1.163e6
     };
 
-    /**
-     * Atmospheric limb-glow tint per body (RGB). {@code null} = airless (no glow).
-     * The shell is drawn as a thin, day-side-brightened scattering halo around the
-     * limb; {@link #ATMO_STRENGTH} sets peak opacity and {@link #ATMO_HEIGHT} the
-     * scale height (in planet radii) that controls how far it bleeds past the edge.
-     */
-    private static final int[][] ATMO_RGB = {
-            null,                    // Mercury  – airless
-            {255, 244, 210},         // Venus    – thick, pale sulphuric haze
-            {150, 205, 255},         // Earth    – blue Rayleigh sky
-            {235, 150, 110},         // Mars     – thin, dusty pink
-            {255, 226, 180},         // Jupiter  – warm ammonia bands
-            {240, 224, 178},         // Saturn   – pale gold
-            {180, 236, 240},         // Uranus   – cyan methane
-            {120, 165, 255},         // Neptune  – deep blue methane
-            {220, 212, 205},         // Pluto    – very thin N2 haze
-            null, null, null         // Ceres, Haumea, Eris – airless/none
-    };
-    /** Peak opacity of each body's atmospheric halo (0 = none). */
-    private static final double[] ATMO_STRENGTH = {
-            0.0, 0.85, 0.80, 0.38, 0.48, 0.42, 0.55, 0.62, 0.16, 0.0, 0.0, 0.0
-    };
-    /** Atmospheric scale height as a fraction of planet radius (halo bleed distance). */
-    private static final double[] ATMO_HEIGHT = {
-            0.0, 0.11, 0.060, 0.045, 0.050, 0.048, 0.052, 0.052, 0.030, 0.0, 0.0, 0.0
-    };
-
     /** Sun's radius (m) */
     private static final double SUN_RADIUS_M = 6.9634e8;
 
@@ -1024,6 +1227,44 @@ public class SolarSystemSimulation extends JPanel
             {}, {}, {}
     };
 
+    /**
+     * Airless, dusty surfaces, shaded with the lunar-Lambert function (see
+     * {@link LinearLight#photometric}): Mercury and the dwarf planets. Every moon but Titan is
+     * one too. The planets with atmospheres keep Lambert — for Jupiter and Saturn the measured
+     * Minnaert exponent in visible light is about 1, which is Lambert.
+     */
+    private static final boolean[] REGOLITH = {
+            true, false, false, false,
+            false, false, false, false, true,
+            true, true, true
+    };
+
+    /**
+     * Geometric albedo per body (NASA planetary fact sheets; for the dwarf planets the albedos
+     * measured from their occultations and thermal emission): the brightness of its full disc. It
+     * sets how much light a planet throws onto its moons and how bright each map is drawn (see
+     * {@link #albedoGain}). Saturn's is its globe's, without the rings.
+     */
+    private static final double[] GEOM_ALBEDO = {
+            0.142, 0.689, 0.434, 0.170,
+            0.538, 0.499, 0.488, 0.442, 0.52,
+            0.09, 0.51, 0.96
+    };
+
+    /**
+     * Geometric albedo per moon, in {@link #MOON_NAMES} order (JPL's satellite physical
+     * parameters). Iapetus is two-faced, 0.05 on its leading side and 0.5 on its trailing side,
+     * and is given the mean of the two.
+     */
+    private static final double[][] MOON_GEOM_ALBEDO = {
+            {}, {}, {0.12},
+            {0.071, 0.068},
+            {0.63, 0.67, 0.43, 0.22},
+            {0.22, 1.375, 0.949, 0.962, 1.229, 0.998, 0.28},
+            {0.35, 0.31, 0.26, 0.53, 0.32},
+            {0.76}, {0.38}, {}, {}, {}
+    };
+
     /** Names of moons per planet */
     static final String[][] MOON_NAMES = {
             {}, {}, {"Moon"},
@@ -1063,6 +1304,10 @@ public class SolarSystemSimulation extends JPanel
             oscI = new double[NAMES.length], oscNode = new double[NAMES.length],
             oscVarpi = new double[NAMES.length], oscM = new double[NAMES.length],
             oscEanom = new double[NAMES.length], oscPeriodY = new double[NAMES.length];
+    /** Translation (world, m) that puts each osculating ellipse through the planet's own centre. */
+    private final double[] oscShift = new double[3 * NAMES.length];
+    /** The massive bodies' system-barycentre states this frame (layout of {@link #ephemerisStates}). */
+    private final double[] ephemBary = new double[6 * NBodyEphemeris.N_MASSIVE];
 
     /** Built-in catalog of real minor bodies (comets, asteroids, distant objects). */
     private final java.util.List<SmallBody> smallBodies = new java.util.ArrayList<>();
@@ -1090,6 +1335,178 @@ public class SolarSystemSimulation extends JPanel
     boolean shadingEnabled = true;
     /** Atmospheric limb glow (thin scattering shell on bodies with an atmosphere). */
     boolean showAtmosphere = true;
+
+    /**
+     * Exposure: the factor the bodies' linear light is scaled by before the display curve, as a
+     * camera's exposure would (1 = the default look: a surface lit by the full Sun overhead shows
+     * its map). Set by the cinematic renderer; see {@link Cinematic}.
+     */
+    double exposure = 1.0;
+    /**
+     * The interactive view's adaptation to the Sun (see {@link #sunAdaptation}): 1 unless the
+     * Sun's disc fills the middle of the view. A cinematic sets its own exposure and leaves it 1.
+     */
+    double sunAdapt = 1;
+    /** The exposure this frame is drawn with: {@link #exposure} times {@link #sunAdapt}. */
+    double viewExposure() { return exposure * sunAdapt * bodyAdapt; }
+    /** The Sun on screen this frame (view pixels): its glare, and whether it is drawn as a disc. */
+    private boolean sunGlare, sunDisc;
+    /** The Sun is drawn this frame as a shaded sphere (its photosphere), so air in front of it shows it bent (see SunBehind). */
+    private boolean sunSphere;
+    private double sunGX, sunGY, sunGR;
+    /** Bodies drawn this frame in front of the Sun: they hide its light, or bend and dim it (see SunSight). */
+    private final java.util.List<SunSight.Occluder> sunOccluders = new ArrayList<>();
+    /** The unit view-frame direction from the eye to the Sun's centre this frame, and its angular radius. */
+    private final double[] sunDir = {0, 0, -1};
+    private double sunAlphaEye;
+
+    /** The unit view-frame direction from the eye through the view point (x, y) px. */
+    private double[] viewDir(double x, double y) {
+        double f = skyFocalPx(), vx = (x - getWidth() / 2.0) / f, vy = -(y - getHeight() / 2.0) / f;
+        double n = Math.sqrt(1 + vx * vx + vy * vy);
+        return new double[]{vx / n, vy / n, -1 / n};
+    }
+
+    /**
+     * Note a body drawn at (x, y) with outline radius r (view pixels) and its air (or null), if it
+     * is in front of part of the Sun: as the cone it fills seen from the eye (see SunSight).
+     */
+    private void noteSunOccluder(double x, double y, double r, Atmosphere atmo) {
+        if (!sunGlare) return;
+        Lens lens = lensFor(x, y, r);
+        if (!(lens.k < Double.POSITIVE_INFINITY)) return;
+        Atmosphere.Limb limb = atmo != null && lens.k > 1.02 * (1 + atmo.top) ? atmo.limb() : null;
+        double[] d = viewDir(x, y);
+        SunSight.Occluder o = new SunSight.Occluder(d[0], d[1], d[2], lens.k, limb);
+        if (SunSight.angle(d[0], d[1], d[2], sunDir[0], sunDir[1], sunDir[2]) < o.reach() + sunAlphaEye) sunOccluders.add(o);
+    }
+    /**
+     * Light refracted into Earth's shadow for the next sphere drawn (see {@link UmbraLight}), or
+     * null, and that sphere's radius in Earth radii; set just before drawing Earth's Moon.
+     */
+    private UmbraLight.Table nextUmbra;
+    private double nextUmbraScale;
+    /**
+     * Sunlight at the next sphere drawn, relative to 1 AU from the Sun: (1 AU / r)². Set just
+     * before drawing a planet or moon and used up by it; anything else drawn is lit as at 1 AU.
+     */
+    private double nextIrr = 1;
+    /** The next sphere's map calibration ({@link #albedoGain}), set and used up with {@link #nextIrr}. */
+    private double nextGain = 1;
+    /** The view's exposure compensation for the light its bodies return (see {@link #bodyAdaptation}). */
+    double bodyAdapt = 1;
+    /** The exposure this view would have on its own, before a lesson's stops or a meter's ({@link #restEv}). */
+    private double restExposure = 1;
+
+    /**
+     * How much brighter than its map a body is drawn, so its full disc has the measured geometric
+     * albedo {@code p}: the maps are pictures, each stretched for display (Neptune's is five times
+     * too dark, the Moon's nearly three times too bright), and only their colour and contrast are
+     * kept. A map of mean reflectance A (luminance, by area) gives a full disc of albedo
+     * (2/3)·A under Lambert's law and A under lunar-Lambert's, which is flat at full phase (see
+     * {@link LinearLight#photometric}). Earth is built from measured layers (surface, clouds,
+     * air) and keeps 1, as does a body of unknown albedo.
+     */
+    private double albedoGain(String key, double p, boolean regolith) {
+        if (!(p > 0)) return 1;
+        double[] a = mapAlbedo(key);
+        double y = 0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2];
+        return y > 1e-4 ? p / (y * (regolith ? 1 : 2.0 / 3)) : 1;
+    }
+
+    /** {@link #albedoGain} for planet {@code i} drawn with map {@code key}. */
+    private double planetGain(int i, String key) {
+        return i == EARTH_INDEX ? 1 : albedoGain(key, GEOM_ALBEDO[i], REGOLITH[i]);
+    }
+
+    /** The map planet {@code i} is drawn with (its own, or its flat colour). */
+    private String planetMapKey(int i) {
+        String k = NAMES[i].toLowerCase();
+        return hasTexture(k) ? k : ensureFlatTexture(COLORS[i].getRGB());
+    }
+
+    /** The map moon {@code m} of planet {@code i} is drawn with. */
+    private String moonMapKey(int i, int m) {
+        String k = MOON_NAMES[i][m].toLowerCase();
+        return hasTexture(k) ? k : ensureFlatTexture(i == 5 && m == 0 ? TITAN_FLAT_RGB : MOON_FLAT_RGB);
+    }
+
+    /** {@link #albedoGain} for moon {@code m} of planet {@code i}. */
+    private double moonGain(int i, int m) {
+        return albedoGain(moonMapKey(i, m), MOON_GEOM_ALBEDO[i][m], !(i == 5 && m == 0));
+    }
+
+    /**
+     * The interactive view's exposure for the light its bodies return: 1 / q̄, q̄ the sunlight
+     * ({@link #irradianceAt}) times the map's calibration ({@link #albedoGain}) averaged over the
+     * bodies whose discs are on screen, weighted by how much of the screen each covers. A view of
+     * one planet then looks as its map at 1 AU, as the eye adapts to what it looks at, while
+     * bodies in the same view keep their true brightness ratio; the weights change smoothly as
+     * the camera moves from one body to another. With no disc on screen it is 1. Scripts keep
+     * their own exposure (the real light, metered by {@code exposure auto}).
+     */
+    private double bodyAdaptation() {
+        int w = getWidth(), h = getHeight();
+        double sw = 0, sq = 0;
+        for (int i = 0; i < NAMES.length; i++) {
+            if (isPlanetVisible(i)) continue;
+            double x = planetX[i] + sunBarycenterX, y = planetY[i] + sunBarycenterY, z = planetZ[i];
+            if (inFront(x, y, z)) {
+                double pr = discRadiusPx(RADIUS_M[i], x, y, z);
+                boolean symbol = lessonActive() && pr < (i == EARTH_INDEX ? 6.0 : 5.0);   // enlarged: lit as at 1 AU
+                if (symbol) pr = i == EARTH_INDEX ? 6.0 : 5.0;
+                double a = discScreenArea(projX(x, y, z), projY(x, y, z), pr, w, h);
+                if (a > 0) { sw += a; sq += a * (symbol ? 1 : irradianceAt(x, y, z) * planetGain(i, planetMapKey(i))); }
+            }
+            if (currentZoom > 10)
+                for (int m = 0; m < MOON_A_M[i].length; m++) {
+                    double[] r = moonRelPos(i, m);
+                    double mx = x + r[0], my = y + r[1], mz = z + r[2];
+                    if (!inFront(mx, my, mz)) continue;
+                    double a = discScreenArea(projX(mx, my, mz), projY(mx, my, mz),
+                            discRadiusPx(MOON_RADIUS_M[i][m], mx, my, mz), w, h);
+                    if (a > 0) { sw += a; sq += a * irradianceAt(mx, my, mz) * moonGain(i, m); }
+                }
+        }
+        return sw > 0 && sq > 0 ? sw / sq : 1;
+    }
+
+    /** About how much of a w × h view a disc of radius r (px) at (x, y) covers; 0 for one under two pixels. */
+    private static double discScreenArea(double x, double y, double r, int w, int h) {
+        if (!(r > 2)) return 0;
+        double x0 = Math.max(0, x - r), x1 = Math.min(w, x + r), y0 = Math.max(0, y - r), y1 = Math.min(h, y + r);
+        return x1 > x0 && y1 > y0 ? (x1 - x0) * (y1 - y0) * (Math.PI / 4) : 0;
+    }
+
+    /** Sunlight at a world point relative to 1 AU: (1 AU / r)², r its distance from the Sun. */
+    private double irradianceAt(double worldX, double worldY, double worldZ) {
+        double dx = worldX - sunBarycenterX, dy = worldY - sunBarycenterY;
+        double r2 = dx * dx + dy * dy + worldZ * worldZ;
+        return r2 > 1 ? Astro.AU_M * Astro.AU_M / r2 : 1;
+    }
+
+    /** A cinematic frame: the scene only, without the HUD, the scale ruler or the info panels. */
+    boolean cinematicFrame = false;
+    /** While true, each frame measures its bodies' light before exposure into {@link #meterSums}. */
+    boolean metering = false;
+    /** Σ L, Σ L² and Σ L³ over the last frame's body pixels (L: luminance of the linear light, before exposure). */
+    final double[] meterSums = new double[3];
+    /**
+     * The frame the meter is reading ({@link #meterFrame}, counted up each tick and each
+     * head-less paint) and the one its sums were last cleared for. A wide window is painted by
+     * Swing in strips, one {@code paintComponent} call each, and the strips of one frame must
+     * add up: clearing the sums in every call left only the last strip's light (often bare sky),
+     * so the exposure metered nothing and the highlight ceiling held nothing back.
+     */
+    private long meterFrame, meterCleared = -1;
+
+    /** Start metering a new frame: the next paint clears the sums before it adds its light. */
+    private void nextMeterFrame() { meterFrame++; }
+
+    /** Add one block of pixels' light sums to the frame's meter (any thread). */
+    void addMeter(double sumL, double sumL2, double sumL3) {
+        synchronized (meterSums) { meterSums[0] += sumL; meterSums[1] += sumL2; meterSums[2] += sumL3; }
+    }
     /** Mutual eclipse shadows between a planet and its moons (shadow transits + lunar eclipses). */
     boolean showEclipses = true;
     /** Emissive city lights on the night side of bodies with a night map (Earth). */
@@ -1097,15 +1514,231 @@ public class SolarSystemSimulation extends JPanel
     /** Rotating cloud layer on bodies with a cloud map (Earth). */
     boolean showClouds = true;
     /**
-     * Tier-2 "GLSL pipeline": shade textured spheres on the GPU via {@link GLSphereRenderer}
-     * instead of the per-pixel CPU loop in {@link #drawTexturedSphere}. Off by default; the
-     * CPU path is always kept as a fallback (and used automatically if the GPU is unavailable).
-     * Enabled by key <b>G</b> / the View menu, or eagerly via {@code -Dsss.gpu}.
+     * Draw the bodies of the 3-D view on the GPU ({@link GLSphereRenderer}, one pass per frame;
+     * see {@link #beginGpuFrame}) instead of shading them per pixel on the CPU. On by default;
+     * the CPU path stays as the fallback, used automatically if no GL context can be made.
+     * Toggled by key <b>G</b> / the View menu; {@code -Dsss.cpu} starts on the CPU.
      */
-    boolean gpuSpheres = System.getProperty("sss.gpu") != null;
+    boolean gpuSpheres = System.getProperty("sss.cpu") == null;
     /** Lazily-created off-screen GPU sphere shader; null until first needed, then cached. */
     private GLSphereRenderer glSpheres;
     private boolean glSpheresTried = false;
+
+    /** The GPU frame being recorded while the 3-D view paints, or null when bodies draw directly. */
+    private GpuFrame gpuFrame;
+    /** A GPU frame's canvas: the sky, then the bodies and the overlay blended in (device pixels). */
+    private BufferedImage gpuCanvas;
+    /** A GPU frame's overlay: everything painted after the sky (device pixels, premultiplied). */
+    private BufferedImage gpuOverlay;
+    /** False if a frame stopped before blending (and so clearing) its overlay. */
+    private boolean gpuOverlayClean;
+    private final java.util.List<Rectangle> gpuRects = new ArrayList<>();
+
+    /** A frame being recorded: the screen it ends on (and its transform), its canvas and overlay. */
+    private record GpuFrame(Graphics2D screen, AffineTransform at, Graphics2D canvas, Graphics2D overlay,
+                            int[] canvasPx, int[] overlayPx, int w, int h, GLSphereRenderer gl) { }
+
+    /**
+     * Start recording the 3-D view's bodies for the GPU. The sky is painted next, into the
+     * returned canvas; {@link #toGpuOverlay} then switches to an overlay the size of the view for
+     * the rest of the scene, in which each body, when it is drawn, only clears its own disc —
+     * the body itself goes to the GPU. {@link #endGpuFrame} lays the GPU's bodies over the sky
+     * and the overlay over them, so whatever was painted before a body (its orbit line, a
+     * farther body's markers) stays hidden behind it, and whatever came after shows on top —
+     * the same back-to-front order as drawing everything in turn. Returns {@code screen}
+     * unchanged (draw directly, on the CPU) when the GPU is off or unavailable.
+     */
+    private Graphics2D beginGpuFrame(Graphics2D screen) {
+        gpuFrame = null;
+        if (!gpuSpheres) return screen;
+        GLSphereRenderer r = gpuRenderer();
+        if (r == null || !r.isAvailable()) { gpuSpheres = false; return screen; }
+        AffineTransform at = screen.getTransform();
+        if (at.getShearX() != 0 || at.getShearY() != 0 || at.getScaleX() <= 0 || at.getScaleY() <= 0) return screen;
+        double sx = at.getScaleX(), sy = at.getScaleY();
+        int dw = (int) Math.ceil(getWidth() * sx), dh = (int) Math.ceil(getHeight() * sy);
+        if (dw < 1 || dh < 1) return screen;
+        if (gpuCanvas == null || gpuCanvas.getWidth() != dw || gpuCanvas.getHeight() != dh) {
+            gpuCanvas = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
+            gpuOverlay = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_ARGB_PRE);
+            gpuOverlayClean = true;
+        }
+        int[] ov = ((DataBufferInt) gpuOverlay.getRaster().getDataBuffer()).getData();
+        if (!gpuOverlayClean) Arrays.fill(ov, 0);
+        gpuOverlayClean = false;
+        Graphics2D c = layerGraphics(gpuCanvas, screen, sx, sy), o = layerGraphics(gpuOverlay, screen, sx, sy);
+        r.setExposure(viewExposure());
+        r.setMetering(metering);
+        r.begin(dw, dh);
+        gpuFrame = new GpuFrame(screen, at, c, o,
+                ((DataBufferInt) gpuCanvas.getRaster().getDataBuffer()).getData(), ov, dw, dh, r);
+        return c;
+    }
+
+    /** Graphics for a frame layer, set up like {@code screen} but drawing in the layer's own device pixels. */
+    private static Graphics2D layerGraphics(BufferedImage img, Graphics2D screen, double sx, double sy) {
+        Graphics2D g = img.createGraphics();
+        g.setRenderingHints(screen.getRenderingHints());
+        g.scale(sx, sy);
+        g.setClip(screen.getClip());
+        g.setFont(screen.getFont());
+        g.setPaint(screen.getPaint());
+        g.setStroke(screen.getStroke());
+        g.setBackground(screen.getBackground());
+        g.setComposite(screen.getComposite());
+        return g;
+    }
+
+    /** The sky is done: the rest of a GPU frame paints into its overlay (see {@link #beginGpuFrame}). */
+    private Graphics2D toGpuOverlay(Graphics2D g2) {
+        return gpuFrame != null ? gpuFrame.overlay() : g2;
+    }
+
+    /**
+     * Draw the recorded frame (see {@link #beginGpuFrame}) onto the screen and return the screen
+     * graphics to go on painting with. If the GPU fails, the frame's bodies are lost, the view
+     * switches to the CPU and repaints.
+     */
+    private Graphics2D endGpuFrame(Graphics2D g2) {
+        GpuFrame f = gpuFrame;
+        if (f == null) return g2;
+        gpuFrame = null;
+        f.canvas().dispose();
+        f.overlay().dispose();
+        int[] cv = f.canvasPx(), ov = f.overlayPx();
+        int w = f.w();
+        boolean drawn = f.gl().end(gpuRects, cv, w);        // the bodies, blended straight onto the sky
+        if (metering && drawn) { double[] m = f.gl().meter(); addMeter(m[0], m[1], m[2]); }
+        if (!drawn) {
+            System.err.println("GPU frame failed, using the CPU path: " + f.gl().lastError());
+            gpuSpheres = false;
+            repaint();
+        }
+        parallelRows(0, f.h(), w, (y0, y1) -> blendOver(ov, w, cv, w, 0, w, y0, y1, true));
+        gpuOverlayClean = true;
+        Graphics2D s = f.screen();
+        s.setTransform(new AffineTransform());
+        s.drawImage(gpuCanvas, (int) Math.round(f.at().getTranslateX()), (int) Math.round(f.at().getTranslateY()), null);
+        s.setTransform(f.at());
+        return s;
+    }
+
+    /**
+     * Premultiplied {@code src} "over" opaque {@code dst} for columns [x0, x1) of rows [y0, y1);
+     * {@code clear} zeroes each source pixel once used (the overlay, ready for the next frame).
+     */
+    private static void blendOver(int[] src, int sStride, int[] dst, int dStride, int x0, int x1, int y0, int y1, boolean clear) {
+        for (int y = y0; y < y1; y++)
+            blendRowOver(src, y * sStride + x0, dst, y * dStride + x0, x1 - x0, clear);
+    }
+
+    /** {@link #blendOver} for {@code n} pixels of one row: {@code src[si…]} over {@code dst[di…]}. */
+    static void blendRowOver(int[] src, int si, int[] dst, int di, int n, boolean clear) {
+        for (int e = si + n; si < e; si++, di++) {
+            int s = src[si];
+            if (s == 0) continue;
+            if (clear) src[si] = 0;
+            int a = s >>> 24;
+            if (a == 255) { dst[di] = s & 0xFFFFFF; continue; }
+            int d = dst[di], ia = 255 - a;
+            int r = ((s >> 16) & 0xFF) + (((d >> 16) & 0xFF) * ia + 127) / 255;
+            int g = ((s >> 8) & 0xFF) + (((d >> 8) & 0xFF) * ia + 127) / 255;
+            int b = (s & 0xFF) + ((d & 0xFF) * ia + 127) / 255;
+            dst[di] = (Math.min(255, r) << 16) | (Math.min(255, g) << 8) | Math.min(255, b);
+        }
+    }
+
+    /**
+     * Clear a body's disc (centre {@code cx, cy}, radii {@code radX, radY}, device pixels) out of
+     * the GPU frame's overlay, as painting it opaque over the overlay would: fully inside, and
+     * by the GPU's own edge coverage at the limb, so the two meet without a seam.
+     */
+    private void clearFromOverlay(double cx, double cy, double radX, double radY) {
+        GpuFrame f = gpuFrame;
+        int[] ov = f.overlayPx();
+        int w = f.w(), h = f.h();
+        double rad = 0.5 * (radX + radY), ix = 1.0 / radX, iy = 1.0 / radY;
+        double rIn = Math.max(0, 1 - 0.5 / rad), rOut = 1 + 0.5 / rad;     // coverage 1 inside rIn, 0 past rOut
+        int ya = Math.max(0, (int) Math.floor(cy - radY * rOut)), yb = Math.min(h, (int) Math.ceil(cy + radY * rOut) + 1);
+        if (ya >= yb) return;
+        parallelRows(ya, yb, (int) Math.min(w, 2 * radX + 2), (y0, y1) -> {
+            for (int y = y0; y < y1; y++) {
+                double ny = (y + 0.5 - cy) * iy, ny2 = ny * ny;
+                if (ny2 >= rOut * rOut) continue;
+                double ho = Math.sqrt(rOut * rOut - ny2) * radX;            // half-width of the touched span
+                int xa = Math.max(0, (int) Math.floor(cx - ho)), xb = Math.min(w, (int) Math.ceil(cx + ho) + 1);
+                double hi2 = rIn * rIn - ny2;
+                int fa = xb, fb = xb;                                         // [fa, fb): fully covered
+                if (hi2 > 0) {
+                    double hi = Math.sqrt(hi2) * radX;
+                    fa = Math.max(xa, (int) Math.ceil(cx - hi - 0.5));
+                    fb = Math.min(xb, (int) Math.floor(cx + hi - 0.5) + 1);
+                    if (fb < fa) fb = fa;
+                }
+                int row = y * w;
+                if (fb > fa) Arrays.fill(ov, row + fa, row + fb, 0);
+                for (int x = xa; x < xb; x++) {
+                    if (x >= fa && x < fb) { x = fb - 1; continue; }
+                    int p = ov[row + x];
+                    if (p == 0) continue;
+                    double nx = (x + 0.5 - cx) * ix;
+                    double cov = (1 - Math.sqrt(nx * nx + ny2)) * rad + 0.5;
+                    if (cov <= 0) continue;
+                    if (cov >= 1) { ov[row + x] = 0; continue; }
+                    int k = (int) ((1 - cov) * 256);
+                    int rb = (((p & 0x00FF00FF) * k) >>> 8) & 0x00FF00FF;
+                    int ag = (((p >>> 8) & 0x00FF00FF) * k) & 0xFF00FF00;
+                    ov[row + x] = ag | rb;
+                }
+            }
+        });
+    }
+
+    /**
+     * The raster window of a body seen through an {@link Lens#exact exact} lens: round the true
+     * outline of its shell {@code rho} radii (surface, air or rings) on screen, or the whole view
+     * when that outline opens past the edge of the field; the disc centre stays at (px, py).
+     */
+    private SphereRaster.Window exactWindow(Graphics2D g2, Lens lens, double px, double py, double rho) {
+        int w = getWidth(), h = getHeight();
+        double[] b = lens.box(rho, w, h, skyFocalPx());
+        if (b == null) b = new double[]{0, 0, w, h};
+        return SphereRaster.window(g2, px, py, b[0], b[1], b[2], b[3], w, h);
+    }
+
+    /**
+     * {@link #clearFromOverlay(double, double, double, double)} for a body seen through an exact
+     * lens: each overlay pixel in its window is tested along its own ray, out to {@code rOut}
+     * outline radii (its air's outline, or 1), with the same edge coverage.
+     */
+    private void clearFromOverlay(SphereRaster.Window win, Lens lens, double radX, double radY, double rOut) {
+        GpuFrame f = gpuFrame;
+        int[] ov = f.overlayPx();
+        int w = f.w();
+        int xa = Math.max(0, win.x0), xb = Math.min(w, win.x0 + win.w);
+        int ya = Math.max(0, win.y0), yb = Math.min(f.h(), win.y0 + win.h);
+        if (xa >= xb || ya >= yb) return;
+        double rad = 0.5 * (radX + radY), ix = 1.0 / radX, iy = 1.0 / radY;
+        parallelRows(ya, yb, xb - xa, (y0, y1) -> {
+            double[] q = new double[2];
+            for (int y = y0; y < y1; y++) {
+                int row = y * w;
+                double ny = -(y + 0.5 - win.cy) * iy;
+                for (int x = xa; x < xb; x++) {
+                    int p = ov[row + x];
+                    if (p == 0) continue;
+                    lens.local((x + 0.5 - win.cx) * ix, ny, q);
+                    double cov = (rOut - Math.hypot(q[0], q[1])) * rad + 0.5;
+                    if (cov <= 0) continue;
+                    if (cov >= 1) { ov[row + x] = 0; continue; }
+                    int k = (int) ((1 - cov) * 256);
+                    int rb = (((p & 0x00FF00FF) * k) >>> 8) & 0x00FF00FF;
+                    int ag = (((p >>> 8) & 0x00FF00FF) * k) & 0xFF00FF00;
+                    ov[row + x] = ag | rb;
+                }
+            }
+        });
+    }
 
     /**
      * The GPU sphere renderer, created on first use. Returns null (and leaves
@@ -1117,6 +1750,7 @@ public class SolarSystemSimulation extends JPanel
             glSpheresTried = true;
             try {
                 glSpheres = new GLSphereRenderer();
+                glSpheres.setMapLoading(SYNC_TEXTURE_LOADS, this::repaint);
                 if (!glSpheres.isAvailable()) {
                     System.err.println("GPU spheres unavailable, using CPU path: " + glSpheres.lastError());
                 }
@@ -1126,6 +1760,33 @@ public class SolarSystemSimulation extends JPanel
             }
         }
         return glSpheres;
+    }
+
+    /** True once creating the GPU renderer has been tried and failed. */
+    boolean gpuKnownUnavailable() {
+        return glSpheresTried && (glSpheres == null || !glSpheres.isAvailable());
+    }
+
+    /**
+     * Start the slow one-time setup the first frame needs on background threads, so it runs
+     * while the window is built rather than one piece after another inside the first paint:
+     * JOGL's global initialisation (on Windows about 2–3 s of driver and native-library
+     * probing) and the star catalogue and sky maps. Each is a synchronized singleton, so the
+     * first frame just waits for whatever has not finished and nothing is built twice.
+     */
+    private static void warmUpInBackground() {
+        Thread sky = new Thread(() -> { StarCatalog.get(); SkyLight.get(); }, "sky-warmup");
+        sky.setDaemon(true);
+        sky.start();
+        // The GL half only where it is tested: elsewhere JOGL is first touched by the first frame.
+        boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
+        if (windows && System.getProperty("sss.cpu") == null) {
+            Thread gl = new Thread(() -> {
+                try { com.jogamp.opengl.GLProfile.initSingleton(); } catch (Throwable ignored) { }  // the first frame reports it
+            }, "gl-warmup");
+            gl.setDaemon(true);
+            gl.start();
+        }
     }
 
 
@@ -1156,6 +1817,7 @@ public class SolarSystemSimulation extends JPanel
         // Direct listener so the canvas responds when it holds focus.
         addKeyListener(new KeyAdapter() {
             @Override public void keyPressed(KeyEvent e) {
+                keyShift = e.isShiftDown();
                 if (!isMenuShortcut(e) && handleGlobalKey(e.getKeyCode())) e.consume();
             }
         });
@@ -1170,6 +1832,7 @@ public class SolarSystemSimulation extends JPanel
             Window w = SwingUtilities.getWindowAncestor(this);
             if (w == null || !w.isActive()) return false;
             if (isMenuShortcut(e)) return false;
+            keyShift = e.isShiftDown();
             return handleGlobalKey(e.getKeyCode());
         });
         // Start 60 FPS timer (skipped in off-screen screenshot mode, where the sim
@@ -1190,9 +1853,11 @@ public class SolarSystemSimulation extends JPanel
         } catch (NumberFormatException ignored) { }
         lastNanos = System.nanoTime();
         if (System.getProperty("sss.shot") == null && System.getProperty("sss.lessonshot") == null
-                && System.getProperty("sss.missionshot") == null) {
+                && System.getProperty("sss.missionshot") == null && System.getProperty("sss.bench") == null
+                && System.getProperty("sss.cine") == null) {
             Timer timer = new Timer(16, this);
             timer.start();
+            watchInput();
         }
     }
 
@@ -1200,6 +1865,9 @@ public class SolarSystemSimulation extends JPanel
      * Ctrl, Alt or Meta held: a menu shortcut (Ctrl+G) or mnemonic (Alt+V), which must not also
      * toggle the plain-letter setting. Ctrl+Alt together is AltGr, which types characters.
      */
+    /** Shift was held with the key being handled. */
+    private boolean keyShift;
+
     private static boolean isMenuShortcut(KeyEvent e) {
         boolean ctrl = e.isControlDown(), alt = e.isAltDown();
         return e.isMetaDown() || ctrl != alt;
@@ -1212,6 +1880,11 @@ public class SolarSystemSimulation extends JPanel
      * behave identically regardless of which component holds focus.
      */
     boolean handleGlobalKey(int code) {
+        if (cinema != null) return cinema.key(code, keyShift);   // while it is open, every key is the cinema's
+        if (shot != null && code != KeyEvent.VK_SHIFT && code != KeyEvent.VK_CONTROL && code != KeyEvent.VK_ALT
+                && code != KeyEvent.VK_META) cutShot();         // any key takes the view back (and still does its job)
+        if (code == KeyEvent.VK_F7) { recordCinemaKey(); return true; }
+        if (code == KeyEvent.VK_F8) { playRecorded(); return true; }
         if (lessonActive() && lessonStudio.handleKey(code)) return true;
         if (skyViewActive) {
             if (code == KeyEvent.VK_ESCAPE || code == KeyEvent.VK_BACK_SPACE || code == KeyEvent.VK_K) { exitSkyView(); return true; }
@@ -1253,6 +1926,8 @@ public class SolarSystemSimulation extends JPanel
                 // Cycle zoom mode: Planet -> Orbit -> Manual
                 if (followingPlanet && cameraFocusIndex >= 0) {
                     zoomMode = (zoomMode + 1) % 3;
+                    autoZoomEnabled = true;          // (Manual turns it back off)
+                    zoomGoal = Double.NaN;
                     updateAutoZoomTarget();
                 }
             }
@@ -1268,12 +1943,20 @@ public class SolarSystemSimulation extends JPanel
                     if (r == null || !r.isAvailable()) gpuSpheres = false;  // no GPU: stay on CPU
                 }
             }
-            // View pitch: [ tilts back toward top-down, ] tilts toward edge-on, \ resets.
-            case KeyEvent.VK_OPEN_BRACKET  -> setViewPitch(viewPitchRad - Math.toRadians(5));
-            case KeyEvent.VK_CLOSE_BRACKET -> setViewPitch(viewPitchRad + Math.toRadians(5));
-            case KeyEvent.VK_COMMA         -> setViewYaw(viewYawRad - Math.toRadians(5));  // orbit left
-            case KeyEvent.VK_PERIOD        -> setViewYaw(viewYawRad + Math.toRadians(5));  // orbit right
-            case KeyEvent.VK_BACK_SLASH    -> { setViewPitch(0.0); setViewYaw(0.0); }      // reset view
+            // View pitch: [ tilts back toward top-down, ] tilts toward edge-on, \ resets. The
+            // view glides there (see easeView) rather than jumping, and repeats stack up.
+            case KeyEvent.VK_OPEN_BRACKET  -> turnViewBy(0, -Math.toRadians(KEY_TURN_DEG));
+            case KeyEvent.VK_CLOSE_BRACKET -> turnViewBy(0, Math.toRadians(KEY_TURN_DEG));
+            case KeyEvent.VK_COMMA         -> turnViewBy(-Math.toRadians(KEY_TURN_DEG), 0);  // orbit left
+            case KeyEvent.VK_PERIOD        -> turnViewBy(Math.toRadians(KEY_TURN_DEG), 0);   // orbit right
+            case KeyEvent.VK_BACK_SLASH    -> {                                              // reset view
+                spinYawV = spinPitchV = 0;
+                yawGoal = viewYawRad - Math.IEEEremainder(viewYawRad, 2 * Math.PI);    // the nearest way round
+                pitchGoal = 0.0;
+            }
+            // + / - dolly the camera in and out, as the wheel does.
+            case KeyEvent.VK_EQUALS, KeyEvent.VK_PLUS, KeyEvent.VK_ADD -> { if (!lessonActive()) dollyBy(WHEEL_STEP); }
+            case KeyEvent.VK_MINUS, KeyEvent.VK_SUBTRACT -> { if (!lessonActive()) dollyBy(1 / WHEEL_STEP); }
             case KeyEvent.VK_O -> showPlanetOrbits = !showPlanetOrbits;
             case KeyEvent.VK_R -> showRings = !showRings;
             case KeyEvent.VK_L -> showLabels = !showLabels;
@@ -1290,7 +1973,7 @@ public class SolarSystemSimulation extends JPanel
                 selectedPlanet = (selectedPlanet + 1) % NAMES.length;
             }
             case KeyEvent.VK_U -> showSunInfo = !showSunInfo;
-            case KeyEvent.VK_T -> { apparentPositions = !apparentPositions; updateEphemeris(); }
+            case KeyEvent.VK_T -> { if (!lessonActive()) { apparentPositions = !apparentPositions; updateEphemeris(); } }   // lessons stay geometric
             case KeyEvent.VK_H -> toggleMenuBarVisibility();
             default -> { return false; }
         }
@@ -1315,6 +1998,8 @@ public class SolarSystemSimulation extends JPanel
        ============================== */
     @Override
     public void mouseWheelMoved(MouseWheelEvent e) {
+        if (cinema != null) return;                     // the script frames the shot
+        cutShot();
         lessonSteer = false;                     // the user is framing the view now
         if (e.isControlDown()) {
             // Ctrl+Scroll: adjust time scale
@@ -1324,13 +2009,10 @@ public class SolarSystemSimulation extends JPanel
         } else if (skyViewActive) {
             skyView().zoom(e.getPreciseWheelRotation());
         } else if (earthExplorerActive) {
-            // Earth Explorer: scroll dives toward / pulls back from the surface.
-            if (e.getPreciseWheelRotation() < 0) {
-                geTargetZoom = Math.min(geTargetZoom * 1.30, GE_MAX_ZOOM);
-            } else {
-                geTargetZoom /= 1.30;
-                if (geTargetZoom < GE_MIN_ZOOM) { exitEarthExplorer(); return; }
-            }
+            // Earth Explorer: scroll dives toward / pulls back from the surface, by as much as
+            // the wheel turned.
+            geTargetZoom = Math.min(geTargetZoom * Math.pow(1.30, -e.getPreciseWheelRotation()), GE_MAX_ZOOM);
+            if (geTargetZoom < GE_MIN_ZOOM) { exitEarthExplorer(); return; }
             repaint();
         } else if (e.getPreciseWheelRotation() < 0 && followingPlanet && !followingMoon
                 && cameraFocusIndex == EARTH_INDEX && hasTexture("earth")
@@ -1340,12 +2022,110 @@ public class SolarSystemSimulation extends JPanel
         } else if (missionPlayer.wheel(e.getX(), e.getY(), e.getWheelRotation())) {
             repaint();                               // scrolled the mission timeline
         } else {
-            // Normal scroll: zoom. (Spacecraft close-ups need far more than a planet's zoom.)
+            // Normal scroll: dolly the camera, by as much as the wheel turned (trackpads send
+            // fractions of a notch), gliding there over the next frames.
             missionPlayer.userTookCamera();
-            double factor = e.getPreciseWheelRotation() < 0 ? 1.1 : 1/1.1;
-            currentZoom *= factor;
-            currentZoom = Math.max(0.02, Math.min(currentZoom, missionPlayer.controlsCamera() ? 2e8 : 50000));
-            targetZoom = currentZoom;
+            dollyBy(Math.pow(WHEEL_STEP, -e.getPreciseWheelRotation()));
+        }
+    }
+
+    /* ---------- The feel of the camera controls ---------- */
+
+    /** Dolly per wheel notch or +/- press: the eye's height above a followed body (or its distance) shrinks by this. */
+    static final double WHEEL_STEP = 1.25;
+    /** How fast a dolly glides to its goal (1/s): about 90 % of the way in 0.16 s. */
+    static final double ZOOM_EASE = 14.0;
+    /** View turn per [ ] , . press (degrees). */
+    static final double KEY_TURN_DEG = 7.5;
+    /** How fast keyboard turns glide to their goal (1/s). */
+    static final double TURN_EASE = 12.0;
+    /** Orbit drag: view turn per pixel dragged (radians), the same both ways. */
+    static final double DRAG_RAD_PER_PX = 0.0065;
+    /** A flung view keeps turning, slowing with this time constant (s)... */
+    static final double SPIN_DECAY_S = 0.25;
+    /** ... from at most this rate (rad/s), so even a hard flick coasts no more than ~35°. */
+    static final double SPIN_MAX = 2.5;
+    /** A press that moves less than this (px) before release is a click, not a drag. */
+    static final int CLICK_SLOP_PX = 5;
+
+    /** The zoom a dolly is gliding toward, or NaN when none is. */
+    private double zoomGoal = Double.NaN;
+    /** The zoom the glide last set; if something else has changed it since, the glide gives way. */
+    private double zoomEased = Double.NaN;
+    /** View angles a keyboard turn is gliding toward, or NaN. */
+    private double yawGoal = Double.NaN, pitchGoal = Double.NaN;
+    /** The turn rate (rad/s) a released drag carries on with, decaying. */
+    private double spinYawV, spinPitchV;
+
+    /**
+     * Move the eye toward the target ({@code factor > 1}) or away. Near a followed body the
+     * steps are taken in height above its surface, so each notch closes the same share of the
+     * remaining gap and the approach slows smoothly as the ground comes up, as a real descent
+     * does, instead of stopping hard at the closest allowed distance. The camera glides to the
+     * new distance (see {@link #easeCamera}); the user is framing the view now, so auto-framing
+     * stops pulling it back.
+     */
+    void dollyBy(double factor) {
+        lessonSteer = false;
+        autoZoomEnabled = false;
+        double rf = followedRadiusMeters();
+        double f = focalPx() / METERS_TO_PIXELS;                     // eye distance = f / zoom
+        double from = Double.isNaN(zoomGoal) ? currentZoom : zoomGoal;
+        double alt = Math.max(f / from - rf, 1e-9);
+        double z = f / (rf + alt / factor);
+        double max = missionPlayer.controlsCamera() ? 2e8 : maxManualZoom();
+        zoomGoal = Math.max(0.02, Math.min(z, max));
+        targetZoom = zoomGoal;
+    }
+
+    /** Glide the view by (dYaw, dPitch) radians from where it is heading. */
+    private void turnViewBy(double dYaw, double dPitch) {
+        lessonSteer = false;
+        spinYawV = spinPitchV = 0;
+        if (dYaw != 0) yawGoal = (Double.isNaN(yawGoal) ? viewYawRad : yawGoal) + dYaw;
+        if (dPitch != 0) pitchGoal = Math.max(0, Math.min(MAX_PITCH_RAD, (Double.isNaN(pitchGoal) ? viewPitchRad : pitchGoal) + dPitch));
+    }
+
+    /**
+     * One frame of the camera's own motion: a dolly gliding to its distance (in log height above
+     * a followed body, so it reads as a steady approach), keyboard turns gliding to their angles,
+     * and a flung orbit-drag coasting to a stop.
+     */
+    private void easeCamera(double dt) {
+        if (!Double.isNaN(zoomGoal)) {
+            if (!Double.isNaN(zoomEased) && currentZoom != zoomEased) {
+                zoomGoal = Double.NaN;                               // a click, lesson or mission took the camera
+            } else {
+                double rf = followedRadiusMeters();
+                double f = focalPx() / METERS_TO_PIXELS;
+                double hc = Math.max(f / currentZoom - rf, 1e-9), hg = Math.max(f / zoomGoal - rf, 1e-9);
+                double k = 1 - Math.exp(-ZOOM_EASE * dt);
+                double lg = Math.log(hg / hc);
+                if (Math.abs(lg) < 1e-3) { currentZoom = zoomGoal; zoomGoal = Double.NaN; }
+                else currentZoom = f / (rf + hc * Math.exp(lg * k));
+            }
+        }
+        zoomEased = Double.isNaN(zoomGoal) ? Double.NaN : currentZoom;
+
+        if (lessonSteer) { yawGoal = pitchGoal = Double.NaN; spinYawV = spinPitchV = 0; }
+        double k = 1 - Math.exp(-TURN_EASE * dt);
+        if (!Double.isNaN(yawGoal)) {
+            double d = yawGoal - viewYawRad;
+            d = Math.IEEEremainder(d, 2 * Math.PI);                    // the short way round
+            if (Math.abs(d) < 1e-4) { setViewYaw(yawGoal); yawGoal = Double.NaN; }
+            else setViewYaw(viewYawRad + d * k);
+        }
+        if (!Double.isNaN(pitchGoal)) {
+            double d = pitchGoal - viewPitchRad;
+            if (Math.abs(d) < 1e-4) { setViewPitch(pitchGoal); pitchGoal = Double.NaN; }
+            else setViewPitch(viewPitchRad + d * k);
+        }
+        if (!draggingView && (spinYawV != 0 || spinPitchV != 0)) {
+            setViewYaw(viewYawRad + spinYawV * dt);
+            setViewPitch(viewPitchRad + spinPitchV * dt);
+            double decay = Math.exp(-dt / SPIN_DECAY_S);
+            spinYawV *= decay; spinPitchV *= decay;
+            if (Math.abs(spinYawV) < 0.01 && Math.abs(spinPitchV) < 0.01) spinYawV = spinPitchV = 0;
         }
     }
 
@@ -1371,7 +2151,7 @@ public class SolarSystemSimulation extends JPanel
 
                 double mpx = projX(moonWorldX, moonWorldY, moonWorldZ);
                 double mpy = projY(moonWorldX, moonWorldY, moonWorldZ);
-                double mr  = Math.max(MOON_RADIUS_M[p][m] * perspScaleAt(moonWorldX, moonWorldY, moonWorldZ), 2.0);
+                double mr  = Math.max(discRadiusPx(MOON_RADIUS_M[p][m], moonWorldX, moonWorldY, moonWorldZ), 2.0);
 
                 double dx = mx - mpx, dy = my - mpy;
                 if (dx * dx + dy * dy < mr * mr * 4) {
@@ -1407,7 +2187,7 @@ public class SolarSystemSimulation extends JPanel
             if (!inFront(planetX[i] + sunBarycenterX, planetY[i] + sunBarycenterY, planetZ[i])) continue;
             double px = projX(planetX[i] + sunBarycenterX, planetY[i] + sunBarycenterY, planetZ[i]);
             double py = projY(planetX[i] + sunBarycenterX, planetY[i] + sunBarycenterY, planetZ[i]);
-            double pr = Math.max(RADIUS_M[i] * perspScaleAt(planetX[i] + sunBarycenterX, planetY[i] + sunBarycenterY, planetZ[i]), 4);
+            double pr = Math.max(discRadiusPx(RADIUS_M[i], planetX[i] + sunBarycenterX, planetY[i] + sunBarycenterY, planetZ[i]), 4);
 
             double dx = mx - px, dy = my - py;
             if (dx * dx + dy * dy < pr * pr * 4) {
@@ -1448,27 +2228,101 @@ public class SolarSystemSimulation extends JPanel
         currentZoom = 1.0;
     }
 
-    @Override public void mouseClicked(MouseEvent e) {
-        if (lessonActive() && e.getClickCount() == 2) { lessonStudio.reaim(); return; }   // back to the step's view
-        if (!skyViewActive && !earthExplorerActive && !lessonActive() && missionPlayer.click(e.getX(), e.getY())) { repaint(); return; }
-        if (!handleScaleRulerClick(e.getX(), e.getY(), getHeight())) {
-            handleClick(e.getX(), e.getY());
-        }
-    }
+    /*
+     * Clicks are taken on release, as long as the pointer stayed within a few pixels of where
+     * it went down (Swing's own mouseClicked needs it not to move at all, so a click with the
+     * slightest jitter used to be lost). A press that travels further is a drag.
+     */
+    @Override public void mouseClicked(MouseEvent e) {}
     @Override public void mousePressed(MouseEvent e) {
-        boolean onRuler = handleScaleRulerClick(e.getX(), e.getY(), getHeight());
-        draggingView = !onRuler;                 // otherwise a bare drag orbits the view
+        requestFocusInWindow();                  // so the keys act on the view after a click
+        if (cinema != null) { cinema.press(e.getX(), e.getY(), getWidth(), getHeight()); return; }
+        cutShot();                               // a click takes the view back from a shot in place
+        pressX = e.getX(); pressY = e.getY();
+        pressMoved = false;
+        pressOnRuler = handleScaleRulerClick(e.getX(), e.getY(), getHeight());
+        pressOnButton = !skyViewActive && !earthExplorerActive && !lessonActive() && missionPlayer.hitAt(e.getX(), e.getY());
+        draggingView = !pressOnRuler && !pressOnButton;   // otherwise a bare drag orbits the view
+        spinYawV = spinPitchV = 0;               // catching a spinning view stops it
+        yawGoal = pitchGoal = Double.NaN;
+        dragVYaw = dragVPitch = 0;
         lastDragX = e.getX();
         lastDragY = e.getY();
+        lastDragNanos = System.nanoTime();
+        missionPlayer.setPointer(e.getX(), e.getY(), pressOnButton);
+        repaint();
     }
     @Override public void mouseReleased(MouseEvent e) {
+        if (cinema != null) { cinema.release(); return; }
+        boolean click = !pressMoved && SwingUtilities.isLeftMouseButton(e);
         stopScaleRulerDrag();
+        if (draggingView && pressMoved && System.nanoTime() - lastDragNanos < 60_000_000L) {
+            double v = Math.hypot(dragVYaw, dragVPitch), cap = v > SPIN_MAX ? SPIN_MAX / v : 1;
+            spinYawV = dragVYaw * cap; spinPitchV = dragVPitch * cap;   // a flick: the view coasts on
+        }
         draggingView = false;
+        missionPlayer.setPointer(e.getX(), e.getY(), false);
+        if (click && !pressOnRuler) {
+            if (lessonActive() && e.getClickCount() == 2) { lessonStudio.reaim(); }   // back to the step's view
+            else if (!skyViewActive && !earthExplorerActive && !lessonActive() && missionPlayer.click(e.getX(), e.getY())) { /* a mission button or craft */ }
+            else handleClick(e.getX(), e.getY());
+        }
+        updateHoverCursor(e.getX(), e.getY());
+        repaint();
     }
     @Override public void mouseEntered(MouseEvent e) {}
-    @Override public void mouseExited(MouseEvent e) {}
+    @Override public void mouseExited(MouseEvent e) {
+        missionPlayer.setPointer(-1, -1, false);
+        repaint();
+    }
+
+    private int pressX, pressY;
+    private boolean pressMoved, pressOnRuler, pressOnButton;
+    /** Smoothed orbit-drag rate (rad/s), handed to the spin on release. */
+    private double dragVYaw, dragVPitch;
+    private long lastDragNanos;
+
+    /** The pointer's shape says what a press there would do: a hand over buttons and bodies. */
+    private void updateHoverCursor(int mx, int my) {
+        int type = Cursor.DEFAULT_CURSOR;
+        if (!skyViewActive && !earthExplorerActive && !lessonActive() && missionPlayer.hitAt(mx, my)) type = Cursor.HAND_CURSOR;
+        else if (getScaleRulerBounds(getHeight()).contains(mx, my)) type = Cursor.MOVE_CURSOR;
+        else if (!skyViewActive && !earthExplorerActive && bodyUnder(mx, my)) type = Cursor.HAND_CURSOR;
+        if (getCursor().getType() != type) setCursor(Cursor.getPredefinedCursor(type));
+    }
+
+    /** True if a click at (mx, my) would pick a planet or (when zoomed in on one) one of its moons. */
+    private boolean bodyUnder(int mx, int my) {
+        if (followingPlanet && cameraFocusIndex >= 0 && currentZoom > 10) {
+            int p = cameraFocusIndex;
+            for (int m = 0; m < MOON_A_M[p].length; m++) {
+                double[] rel = moonRelPos(p, m);
+                double wx = planetX[p] + sunBarycenterX + rel[0], wy = planetY[p] + sunBarycenterY + rel[1], wz = planetZ[p] + rel[2];
+                if (!inFront(wx, wy, wz)) continue;
+                double r = Math.max(discRadiusPx(MOON_RADIUS_M[p][m], wx, wy, wz), 2.0);
+                double dx = mx - projX(wx, wy, wz), dy = my - projY(wx, wy, wz);
+                if (dx * dx + dy * dy < r * r * 4) return true;
+            }
+        }
+        for (int i = 0; i < NAMES.length; i++) {
+            double wx = planetX[i] + sunBarycenterX, wy = planetY[i] + sunBarycenterY, wz = planetZ[i];
+            if (!inFront(wx, wy, wz)) continue;
+            double r = Math.max(discRadiusPx(RADIUS_M[i], wx, wy, wz), 4);
+            double dx = mx - projX(wx, wy, wz), dy = my - projY(wx, wy, wz);
+            if (dx * dx + dy * dy < r * r * 4) return true;
+        }
+        return false;
+    }
 
     @Override public void mouseDragged(MouseEvent e) {
+        if (cinema != null) { cinema.drag(e.getX(), e.getY(), getWidth(), getHeight()); return; }
+        if (!pressMoved && Math.abs(e.getX() - pressX) <= CLICK_SLOP_PX && Math.abs(e.getY() - pressY) <= CLICK_SLOP_PX) {
+            return;                              // still a click: don't nudge the view yet
+        }
+        if (!pressMoved) {
+            pressMoved = true;
+            if (pressOnButton) missionPlayer.setPointer(e.getX(), e.getY(), false);   // dragged off: no click
+        }
         if (skyViewActive) {
             lessonSteer = false;                 // the user is aiming the sky now
             skyView().drag(e.getX() - lastDragX, e.getY() - lastDragY);
@@ -1499,10 +2353,18 @@ public class SolarSystemSimulation extends JPanel
             // the out-of-plane oscillation).
             int dx = e.getX() - lastDragX;
             int dy = e.getY() - lastDragY;
-            setViewYaw(viewYawRad + dx * 0.01);
-            setViewPitch(viewPitchRad + dy * 0.005);
+            setViewYaw(viewYawRad + dx * DRAG_RAD_PER_PX);
+            setViewPitch(viewPitchRad + dy * DRAG_RAD_PER_PX);
+            // The drag's turn rate, smoothed over the last few events, for a flick on release.
+            long now = System.nanoTime();
+            double dt = Math.max(1e-3, (now - lastDragNanos) / 1e9);
+            double w = Math.min(1, dt / 0.05);
+            dragVYaw += (dx * DRAG_RAD_PER_PX / dt - dragVYaw) * w;
+            dragVPitch += (dy * DRAG_RAD_PER_PX / dt - dragVPitch) * w;
+            lastDragNanos = now;
             lastDragX = e.getX();
             lastDragY = e.getY();
+            if (getCursor().getType() != Cursor.MOVE_CURSOR) setCursor(Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR));
         } else {
             updateScaleRulerDrag(e.getX(), e.getY());
         }
@@ -1514,7 +2376,11 @@ public class SolarSystemSimulation extends JPanel
     private int lastDragY = 0;
     private int lastDragX = 0;
 
-    @Override public void mouseMoved(MouseEvent e) {}
+    @Override public void mouseMoved(MouseEvent e) {
+        if (cinema != null) { cinema.move(e.getX(), e.getY()); return; }
+        if (missionPlayer.setPointer(e.getX(), e.getY(), false)) repaint();   // a button lit up or went out
+        updateHoverCursor(e.getX(), e.getY());
+    }
 
     /* ==============================
        RENDERING
@@ -1560,14 +2426,14 @@ public class SolarSystemSimulation extends JPanel
      * parallax as the camera moves through the system.
      */
     private void drawStarfield(Graphics2D g2, int w, int h) {
-        g2.setPaint(new GradientPaint(0, 0, new Color(6, 8, 16), 0, h, new Color(3, 4, 10)));
-        g2.fillRect(0, 0, w, h);
         StarCatalog cat = showRealStars ? StarCatalog.get() : null;
-        if (cat == null) return;
-        ensureStarDirections(cat);
-        double f = skyFocalPx(), cx = w / 2.0, cy = h / 2.0;
-        drawMilkyWayBackdrop(g2, w, h, f, cat);
+        if (cat != null) ensureStarDirections(cat);
+        drawBackground(g2, w, h, skyFocalPx(), cat);
+    }
 
+    /** The constellation figures (when shown), drawn into the cached sky background. */
+    private void drawConstellations(Graphics2D g2, int w, int h, double f, StarCatalog cat) {
+        double cx = w / 2.0, cy = h / 2.0;
         Object oldAA = g2.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         if (showConstellations) {
@@ -1585,6 +2451,14 @@ public class SolarSystemSimulation extends JPanel
                 g2.draw(path);
             }
         }
+        if (oldAA != null) g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, oldAA);
+    }
+
+    /** The bright stars as sprites: the sky without {@link SkyLight}'s maps. */
+    private void drawStars(Graphics2D g2, int w, int h, double f, StarCatalog cat) {
+        double cx = w / 2.0, cy = h / 2.0;
+        Object oldAA = g2.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         for (int i = 0; i < cat.n; i++) {
             if (cat.vmag[i] > SKY_LIMIT_MAG + 0.5) continue;
             double[] s = skyToScreen(starWX[i], starWY[i], starWZ[i], f, cx, cy);
@@ -1600,6 +2474,72 @@ public class SolarSystemSimulation extends JPanel
         if (oldAA != null) g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, oldAA);
     }
 
+    /**
+     * See the sky with the camera's exposure (cinematic {@code sky camera}): a photograph exposed
+     * for sunlit bodies shows no stars. Off, the sky is drawn as a dark-adapted eye sees it.
+     */
+    boolean skyCamera = false;
+    /**
+     * The camera's iris under {@link #skyCamera}: its blades (under 3: none, no rays), f-number
+     * and how curved the blades are (0 straight: thin spikes), which make the diffraction rays
+     * round the Sun (see SunSight.Spikes).
+     */
+    int apertureBlades = 9;
+    double apertureF = 11, apertureCurve = 0.3;
+
+    /** Radius of the Sun meter's spot, in the window's shorter sides. */
+    static final double SUN_METER_SPOT = 0.15;
+    /** Mean disc radiance the meter brings the Sun to when it fills the spot. */
+    static final double SUN_METER_TARGET = 0.6;
+
+    /**
+     * Exposure factor for a Sun of radius {@code r} at (cx, cy) in a w × h view: a spot meter
+     * at the middle of the view, as the eye fixing on the Sun or a camera metering on it.
+     * The spot (radius {@link #SUN_METER_SPOT} of the shorter side) averages the logarithm of
+     * the light: c of it is the Sun's disc (46 000), the rest the usual scene (exposure 1), so
+     * the factor is (target / 46 000)^c. The meter gives the Sun priority, as one does for a
+     * bright subject: c counts the Sun's share of the spot double, so a disc over half the
+     * spot sets the exposure. A small Sun leaves the exposure alone; once its disc fills the
+     * middle of the view, the disc shows its surface, the planets and stars go dark, as they
+     * do in any photograph of the Sun.
+     */
+    static double sunAdaptation(double cx, double cy, double r, int w, int h) {
+        double rho = SUN_METER_SPOT * Math.max(1, Math.min(w, h));
+        double c = circleOverlap(r, rho, Math.hypot(cx - w / 2.0, cy - h / 2.0)) / (Math.PI * rho * rho);
+        c = (c - 0.02) / 0.48;                              // a Sun of a few pixels isn't metered
+        return c <= 0 ? 1 : Math.pow(SUN_METER_TARGET / SolarDisc.RADIANCE, Math.min(1, c));
+    }
+
+    /** In a lesson, a Sun at least this many pixels in radius is what the viewer looks at. */
+    static final double LESSON_SUN_METER_R = 8;
+
+    /** Area shared by two discs of radii a and b whose centres are d apart. */
+    static double circleOverlap(double a, double b, double d) {
+        if (d >= a + b) return 0;
+        if (d <= Math.abs(a - b)) { double m = Math.min(a, b); return Math.PI * m * m; }
+        double ca = Math.max(-1, Math.min(1, (d * d + a * a - b * b) / (2 * d * a)));
+        double cb = Math.max(-1, Math.min(1, (d * d + b * b - a * a) / (2 * d * b)));
+        double k = (-d + a + b) * (d + a - b) * (d - a + b) * (d + a + b);
+        return a * a * Math.acos(ca) + b * b * Math.acos(cb) - 0.5 * Math.sqrt(Math.max(0, k));
+    }
+
+    /** The camera as {@link SkyLight} wants it: equatorial (ICRS) directions to camera axes. */
+    private SkyLight.View skyView(double f, double cx, double cy) {
+        double[] rot = new double[9];
+        for (int k = 0; k < 3; k++) {
+            double[] e = Astro.eqToEcl(k == 0 ? 1 : 0, k == 1 ? 1 : 0, k == 2 ? 1 : 0);
+            double[] wv = eclToWorld(e[0], e[1], e[2]);
+            double xv = -(wv[0] * viewCosY - wv[1] * viewSinY);    // as skyToScreen
+            double yr = wv[0] * viewSinY + wv[1] * viewCosY;
+            double sd = yr * viewCosP - wv[2] * viewSinP;
+            if (viewSinR != 0) { double r = xv * viewCosR + sd * viewSinR; sd = -xv * viewSinR + sd * viewCosR; xv = r; }
+            rot[k] = xv;
+            rot[3 + k] = sd;
+            rot[6 + k] = yr * viewSinP + wv[2] * viewCosP;
+        }
+        return new SkyLight.View(rot, f, cx, cy);
+    }
+
     /** Screen position of a direction at infinity (world axes), or null if it's behind the camera. */
     private double[] skyToScreen(double wx, double wy, double wz, double f, double cx, double cy) {
         double xv = -(wx * viewCosY - wy * viewSinY);       // screen right (see projX)
@@ -1607,7 +2547,306 @@ public class SolarSystemSimulation extends JPanel
         double zv = yr * viewSinP + wz * viewCosP;          // toward the viewer
         if (zv > -1e-3) return null;
         double sd = yr * viewCosP - wz * viewSinP;
+        if (viewSinR != 0) { double r = xv * viewCosR + sd * viewSinR; sd = -xv * viewSinR + sd * viewCosR; xv = r; }
         return new double[]{ cx + f * xv / -zv, cy + f * sd / -zv };
+    }
+
+    /**
+     * The whole sky behind the system — the deep-space gradient, the Milky Way, the stars and the
+     * constellation figures — at the screen's own resolution. They sit at infinity, so they move
+     * only when the view turns, zooms or resizes (or the date moves the stars by a year of proper
+     * motion, or a toggle changes); it is redrawn then and copied as is every other frame.
+     */
+    private BufferedImage skyBackground;
+    /** The sky's linear light while it is drawn (kept between redraws). */
+    private float[] skyLinear;
+    private String skyBackgroundKey = "";
+
+    /** Paint the sky from the cache above (drawn with the very operations a frame would do). */
+    private void drawBackground(Graphics2D g2, int w, int h, double f, StarCatalog cat) {
+        if (w <= 0 || h <= 0) return;
+        // Device pixels, so the stars stay single-pixel sharp on a HiDPI screen.
+        AffineTransform at = g2.getTransform();
+        boolean device = at.getShearX() == 0 && at.getShearY() == 0 && at.getScaleX() > 0 && at.getScaleY() > 0;
+        double sx = device ? at.getScaleX() : 1, sy = device ? at.getScaleY() : 1;
+        int dw = (int) Math.ceil(w * sx), dh = (int) Math.ceil(h * sy);
+        SkyLight sky = cat != null ? SkyLight.get() : null;
+        String key = dw + "x" + dh + ":" + (float) sx + ":" + (float) sy + (cat == null ? ":plain"
+                : ":" + (float) viewYawRad + ":" + (float) viewPitchRad + ":" + (float) viewRollRad + ":" + (float) f + ":" + starEpochYears + ":" + showConstellations
+                  + (skyCamera ? ":camera" + (float) viewExposure() : ":eye" + (float) eyeAdapt()));
+        if (skyBackground == null || !key.equals(skyBackgroundKey)) {
+            if (skyBackground == null || skyBackground.getWidth() != dw || skyBackground.getHeight() != dh)
+                skyBackground = new BufferedImage(dw, dh, BufferedImage.TYPE_INT_RGB);
+            if (sky != null) {
+                // The sky in linear light (SkyLight): seen by the dark-adapted eye, or (in a
+                // cinematic that asks for it) by the camera at the bodies' own exposure.
+                if (skyLinear == null || skyLinear.length != dw * dh * 3) skyLinear = new float[dw * dh * 3];
+                else java.util.Arrays.fill(skyLinear, 0f);
+                float[] lin = skyLinear;
+                double scale = SkyLight.S10 * (skyCamera ? viewExposure() : Math.pow(2, SkyLight.EYE_EV) * eyeAdapt());
+                sky.render(lin, dw, dh, skyView(f * sx, dw / 2.0, dh / 2.0), scale, !skyCamera, Math.sqrt(sx * sy),
+                        cat, simTimeSec / (365.25 * DAY));
+                SkyLight.encode(lin, ((java.awt.image.DataBufferInt) skyBackground.getRaster().getDataBuffer()).getData(), dw, dh);
+            }
+            Graphics2D bg = skyBackground.createGraphics();
+            bg.setRenderingHints(g2.getRenderingHints());
+            bg.setComposite(AlphaComposite.SrcOver);
+            if (sx != 1 || sy != 1) bg.scale(sx, sy);
+            if (sky == null) {
+                bg.setPaint(new GradientPaint(0, 0, new Color(6, 8, 16), 0, h, new Color(3, 4, 10)));
+                bg.fillRect(0, 0, w, h);
+                if (cat != null) {
+                    drawMilkyWayBackdrop(bg, w, h, f, cat);
+                    drawStars(bg, w, h, f, cat);
+                }
+            }
+            if (cat != null) drawConstellations(bg, w, h, f, cat);
+            bg.dispose();
+            skyBackgroundKey = key;
+        }
+        boolean dev = device && (sx != 1 || sy != 1);
+        int ox = dev ? (int) Math.round(at.getTranslateX()) : 0, oy = dev ? (int) Math.round(at.getTranslateY()) : 0;
+        if (dev) g2.setTransform(new AffineTransform());
+        g2.drawImage(skyBackground, ox, oy, null);
+        if (dev) g2.setTransform(at);
+    }
+
+    /** The Sun adaptation as the sky's cached image uses it: rounded to an eighth of a stop. */
+    private double eyeAdapt() {
+        return Math.pow(2, Math.round(Math.log(sunAdapt) / Math.log(2) * 8) / 8.0);
+    }
+
+    private BufferedImage glareImage;
+    private float[] glareLinear;
+    /** The Sun's colour, a 5772 K blackbody (D65 white balance, unit luminance): faintly warm white. */
+    private static final double[] SUN_RGB = new double[3];
+    static { SkyLight.blackbody(5772, SUN_RGB); }
+
+    /**
+     * The Sun's glare: the halo of the same point spread function the stars have
+     * ({@link SkyLight#splat}), carrying the light of the whole disc at the frame's exposure, in
+     * the Sun's colour. A disc under two pixels across is drawn here as a point, core and halo; a
+     * larger one gets the halo round its edge (the disc itself is a sphere, drawn with the bodies).
+     * With a body in front of the Sun, the halo is that of each ray of the disc traced past it
+     * ({@link SunSight.Glare}): it lies round the light that gets through, and none comes from
+     * the part the body hides.
+     * Glare is light scattered in the eye or the lens, so it is laid over the whole finished scene,
+     * the orbits and the bodies too: lines that pass near the Sun are lost in its glow, as anything
+     * faint beside it would be. Laid over in display values as a screen blend (the glare's light
+     * added, then held under white).
+     */
+    private void drawSunGlare(Graphics2D g2) {
+        AffineTransform at = g2.getTransform();
+        boolean device = at.getShearX() == 0 && at.getShearY() == 0 && at.getScaleX() > 0 && at.getScaleY() > 0;
+        double sx = device ? at.getScaleX() : 1, sy = device ? at.getScaleY() : 1;
+        int dw = (int) Math.ceil(getWidth() * sx), dh = (int) Math.ceil(getHeight() * sy);
+        // Only the light that the bodies in front let through gives glare (see visibleSun).
+        double[] vis = visibleSun();
+        double vmax = Math.max(vis[2], Math.max(vis[3], vis[4]));
+        if (vmax <= 0) return;
+        boolean point = sunGR <= 2;
+        double cx = point ? vis[0] * sx : sunGX * sx, cy = point ? vis[1] * sy : sunGY * sy, r = sunGR * Math.sqrt(sx * sy);
+        double e = viewExposure() * SolarDisc.RADIANCE * Math.PI * sunGR * sunGR * sx * sy * vmax;   // the light that reaches us
+        double reach0 = SkyLight.haloReach(e, point ? 0 : r);
+        final double reach = point ? Math.min(reach0, 256 + 4) : reach0;
+        boolean spikes = skyCamera && apertureBlades >= 3;   // a camera's iris: the rays round the Sun
+        // The rays reach across the frame.
+        int x0 = spikes ? 0 : Math.max(0, (int) Math.floor(cx - reach)), x1 = spikes ? dw : Math.min(dw, (int) Math.ceil(cx + reach) + 1);
+        int y0 = spikes ? 0 : Math.max(0, (int) Math.floor(cy - reach)), y1 = spikes ? dh : Math.min(dh, (int) Math.ceil(cy + reach) + 1);
+        if (dw < 1 || dh < 1 || x0 >= x1 || y0 >= y1 || e < 1e-4) return;
+        if (glareLinear == null || glareLinear.length != dw * dh * 3) glareLinear = new float[dw * dh * 3];
+        int bw = x1 - x0, bh = y1 - y0;
+        if (glareImage == null || glareImage.getWidth() < bw || glareImage.getHeight() < bh)
+            glareImage = new BufferedImage(Math.max(bw, glareImage == null ? 0 : glareImage.getWidth()),
+                    Math.max(bh, glareImage == null ? 0 : glareImage.getHeight()), BufferedImage.TYPE_INT_ARGB_PRE);
+        float[] gl = glareLinear;
+        double e0 = e / vmax;                                     // the whole disc's light
+        double er = e0 * SUN_RGB[0] * vis[2], eg = e0 * SUN_RGB[1] * vis[3], eb = e0 * SUN_RGB[2] * vis[4];
+        double fd = skyFocalPx() * Math.sqrt(sx * sy), vx = getWidth() / 2.0 * sx, vy = getHeight() / 2.0 * sy;
+        SunSight.Seen seen = null;
+        int n = 32;
+        if (point) SkyLight.splat(gl, dw, dh, cx, cy, er, eg, eb);
+        else if (sunOccluders.isEmpty())
+            java.util.stream.IntStream.range(y0, y1).parallel().forEach(y -> SkyLight.discHalo(gl, dw, y, y + 1, cx, cy, r, reach, er, eg, eb));
+        else {
+            // The halo of each traced ray of the disc that gets past the bodies, from where it is
+            // seen (SunSight.Glare): rays a grid step no wider than the halo's core apart.
+            while (n < 64 && 2 * r / n > SkyLight.HALO_R0) n *= 2;
+            seen = SunSight.trace(sunDir, sunAlphaEye, sunOccluders, n);
+            SunSight.Glare glare = new SunSight.Glare(seen, vx, vy, fd, e0 * SUN_RGB[0], e0 * SUN_RGB[1], e0 * SUN_RGB[2]);
+            java.util.stream.IntStream.range(y0, y1).parallel().forEach(y -> glare.draw(gl, dw, y, y + 1, cx, cy, reach));
+        }
+        if (spikes) {
+            // The frame is a full-frame sensor, 24 mm tall (as the cinematic lens is given).
+            SunSight.Spikes sp = new SunSight.Spikes(apertureBlades, apertureF, 0.024 / dh, apertureCurve);
+            sp.knee = SunSight.Spikes.KNEE;
+            if (point) sp.draw(gl, dw, dh, new double[]{cx}, new double[]{cy}, new double[]{er, eg, eb}, 0);
+            else {
+                if (seen == null) seen = SunSight.trace(sunDir, sunAlphaEye, java.util.List.of(), n);
+                int cells = seen.n() * seen.n(), m = 0;
+                double[] px = new double[cells], py = new double[cells], li = new double[3 * cells];
+                double[] k = {e0 * SUN_RGB[0] / seen.full()[0], e0 * SUN_RGB[1] / seen.full()[1], e0 * SUN_RGB[2] / seen.full()[2]};
+                for (int i = 0; i < cells; i++) {
+                    // Only cells that carry light and lie in front of the lens are imaged (a cell
+                    // at the lens's plane would project to infinity).
+                    double dz = seen.dir()[3 * i + 2];
+                    if (!(dz < -1e-6) || !(seen.light()[3 * i] + seen.light()[3 * i + 1] + seen.light()[3 * i + 2] > 0)) continue;
+                    px[m] = vx + fd * seen.dir()[3 * i] / -dz;
+                    py[m] = vy - fd * seen.dir()[3 * i + 1] / -dz;
+                    for (int c = 0; c < 3; c++) li[3 * m + c] = seen.light()[3 * i + c] * k[c];
+                    m++;
+                }
+                if (m > 0) sp.draw(gl, dw, dh, java.util.Arrays.copyOf(px, m), java.util.Arrays.copyOf(py, m),
+                        java.util.Arrays.copyOf(li, 3 * m), 2 * r / seen.n());
+            }
+        }
+        int[] dst = ((DataBufferInt) glareImage.getRaster().getDataBuffer()).getData();
+        int stride = glareImage.getWidth();
+        java.util.stream.IntStream.range(y0, y1).parallel().forEach(y -> {
+            double[] c = new double[3];
+            for (int x = x0, o = (y * dw + x0) * 3, d = (y - y0) * stride; x < x1; x++, o += 3, d++) {
+                c[0] = gl[o]; c[1] = gl[o + 1]; c[2] = gl[o + 2];
+                if (c[0] == 0 && c[1] == 0 && c[2] == 0) { dst[d] = 0; continue; }
+                gl[o] = gl[o + 1] = gl[o + 2] = 0;
+                int cr = LinearLight.encode(c[0]), cg = LinearLight.encode(c[1]), cb = LinearLight.encode(c[2]);
+                int a = Math.max(cr, Math.max(cg, cb));
+                dst[d] = a << 24 | cr << 16 | cg << 8 | cb;
+            }
+        });
+        Composite comp = g2.getComposite();
+        g2.setComposite(AlphaComposite.SrcOver);
+        boolean dev = device && (sx != 1 || sy != 1);
+        int ox = dev ? (int) Math.round(at.getTranslateX()) : 0, oy = dev ? (int) Math.round(at.getTranslateY()) : 0;
+        if (dev) g2.setTransform(new AffineTransform());
+        g2.drawImage(glareImage.getSubimage(0, 0, bw, bh), ox + x0, oy + y0, null);
+        if (dev) g2.setTransform(at);
+        g2.setComposite(comp);
+    }
+
+    /** Mean linear albedo (RGB) of each map, by area on the sphere, from its smallest level. */
+    private final Map<String, double[]> meanAlbedo = new HashMap<>();
+
+    /** The mean linear albedo (RGB) of map {@code key} by area on the sphere (0.3 grey if it has none). */
+    private double[] mapAlbedo(String key) {
+        return meanAlbedo.computeIfAbsent(key, kk -> {
+            SphereRaster.Tex t = hasTexture(kk) ? texMip(kk) : null;
+            if (t == null) return new double[]{0.3, 0.3, 0.3};
+            int n = t.lv.length - 1, w = t.w[n], h = t.h[n];
+            int[] q = t.lv[n];
+            double[] a = new double[3];
+            double sw = 0;
+            for (int y = 0; y < h; y++) {
+                double cw = Math.cos(((y + 0.5) / h - 0.5) * Math.PI);   // a row's share of the sphere
+                for (int x = 0; x < w; x++) {
+                    int c = q[y * w + x];
+                    a[0] += cw * LinearLight.DECODE[(c >> 16) & 0xFF];
+                    a[1] += cw * LinearLight.DECODE[(c >> 8) & 0xFF];
+                    a[2] += cw * LinearLight.DECODE[c & 0xFF];
+                }
+                sw += cw * w;
+            }
+            for (int c = 0; c < 3; c++) a[c] /= sw;
+            return a;
+        });
+    }
+
+    /**
+     * A body too small to show a disc (a radius of two pixels or less), photographed: a point of
+     * the stars' spread ({@link SkyLight#splat}) carrying the light its disc would have, so it
+     * fades smoothly into the resolved sphere as it grows. That light is the disc's area times the
+     * map's mean albedo times the surface's photometric function averaged over the disc at this
+     * phase, integrated over a grid on the disc with the same function the spheres are shaded with
+     * ({@link LinearLight#photometric}, lunar-Lambert for regolith), times the sunlight there
+     * and the map's calibration {@code irr} (relative to 1 AU; see {@link #albedoGain}), at the
+     * frame's exposure. Saturn's rings and Earth's clouds
+     * are left out of it, so those two are a little faint.
+     */
+    private void drawPointBody(Graphics2D g2, String key, double px, double py, double pr,
+                               double lx, double ly, double lz, boolean regolith, double irr) {
+        double ln = Math.sqrt(lx * lx + ly * ly + lz * lz);
+        if (!(ln > 1e-12)) return;
+        double[] L = {lx / ln, ly / ln, lz / ln};
+        lensFor(px, py, pr).turn(L, 0);                       // along the body's own line of sight
+        double lunarL = regolith ? LinearLight.lunarL(Math.acos(Math.max(-1, Math.min(1, L[2])))) : 0;
+        final int N = 32;
+        double cell = 4.0 / (N * N), phot = 0;                 // ∫ over the unit disc of the photometric function
+        for (int j = 0; j < N; j++)
+            for (int k = 0; k < N; k++) {
+                double u = (k + 0.5) * 2.0 / N - 1, v = (j + 0.5) * 2.0 / N - 1, rr = u * u + v * v;
+                if (rr >= 1) continue;
+                double nz = Math.sqrt(1 - rr);
+                phot += LinearLight.photometric(u * L[0] + v * L[1] + nz * L[2], nz, lunarL) * cell;
+            }
+        if (regolith) phot *= LinearLight.regolithPhase(Math.acos(Math.max(-1, Math.min(1, L[2]))));
+        if (!(phot > 0)) return;
+        double[] alb = mapAlbedo(key);
+        AffineTransform at = g2.getTransform();
+        boolean device = at.getShearX() == 0 && at.getShearY() == 0 && at.getScaleX() > 0 && at.getScaleY() > 0;
+        double sx = device ? at.getScaleX() : 1, sy = device ? at.getScaleY() : 1;
+        double E = viewExposure();
+        double light = phot * pr * pr * sx * sy * irr;         // device pixels' worth of a lit albedo-1 surface
+        double er = E * light * alb[0], eg = E * light * alb[1], eb = E * light * alb[2];
+        double emax = Math.max(er, Math.max(eg, eb));
+        if (emax < 1e-4 && !metering) return;
+        double cx = px * sx, cy = py * sy;
+        int reach = (int) Math.ceil(Math.min(SkyLight.haloReach(emax, 0), 96));
+        int x0 = (int) Math.floor(cx) - reach, y0 = (int) Math.floor(cy) - reach, bw = 2 * reach + 1, bh = bw;
+        float[] buf = new float[bw * bh * 3];
+        SkyLight.splat(buf, bw, bh, cx - x0, cy - y0, er, eg, eb);
+        Rectangle clip = g2.getClipBounds();                   // a strip of a wide window: the point is metered
+        boolean meterHere = clip == null || clip.contains(px, py);   // in the one strip that holds it
+        if (metering && E > 0 && meterHere) {                  // the meter reads the light before exposure
+            double sL = 0, sL2 = 0, sL3 = 0;
+            for (int o = 0; o < buf.length; o += 3) {
+                double Y = (0.2126 * buf[o] + 0.7152 * buf[o + 1] + 0.0722 * buf[o + 2]) / E;
+                sL += Y; sL2 += Y * Y; sL3 += Y * Y * Y;
+            }
+            addMeter(sL, sL2, sL3);
+        }
+        BufferedImage img = new BufferedImage(bw, bh, BufferedImage.TYPE_INT_ARGB_PRE);
+        int[] dst = ((DataBufferInt) img.getRaster().getDataBuffer()).getData();
+        boolean any = false;
+        for (int o = 0, d = 0; d < dst.length; o += 3, d++) {
+            int cr = LinearLight.encode(buf[o]), cg = LinearLight.encode(buf[o + 1]), cb = LinearLight.encode(buf[o + 2]);
+            int a = Math.max(cr, Math.max(cg, cb));
+            if (a > 0) any = true;
+            dst[d] = a << 24 | cr << 16 | cg << 8 | cb;
+        }
+        if (!any) return;
+        Composite comp = g2.getComposite();
+        g2.setComposite(AlphaComposite.SrcOver);
+        boolean dev = device && (sx != 1 || sy != 1);
+        int ox = dev ? (int) Math.round(at.getTranslateX()) : 0, oy = dev ? (int) Math.round(at.getTranslateY()) : 0;
+        if (dev) g2.setTransform(new AffineTransform());
+        g2.drawImage(img, ox + x0, oy + y0, null);
+        if (dev) g2.setTransform(at);
+        g2.setComposite(comp);
+    }
+
+    /**
+     * The Sun's light that the bodies in front let through (see {@link SunSight#visible}): {x, y,
+     * er, eg, eb, tr, tg, tb}, the centroid of the light seen (view pixels), the share of the
+     * whole disc's light seen per channel and the brightness of what is seen relative to the
+     * disc's, per channel.
+     */
+    private double[] visibleSun() {
+        if (sunOccluders.isEmpty()) return new double[]{sunGX, sunGY, 1, 1, 1, 1, 1, 1};
+        double[] v = SunSight.visible(sunDir, sunAlphaEye, sunOccluders, sunGR < 0.5 ? 1 : 24);
+        double f = skyFocalPx(), z = Math.min(-1e-9, v[2]);
+        return new double[]{getWidth() / 2.0 + f * v[0] / -z, getHeight() / 2.0 - f * v[1] / -z,
+                v[3], v[4], v[5], v[6], v[7], v[8]};
+    }
+
+    /**
+     * {@code g2}'s clip with the Sun's disc left out, or null when the Sun is not drawn as a disc:
+     * orbits, belts and the like are drawn with it, so their lines do not cross the photosphere.
+     */
+    private Shape clipOutSun(Graphics2D g2) {
+        if (!sunDisc) return null;
+        Shape c = g2.getClip();
+        Area a = new Area(c != null ? c : new Rectangle(0, 0, getWidth(), getHeight()));
+        a.subtract(new Area(new Ellipse2D.Double(sunGX - sunGR, sunGY - sunGR, 2 * sunGR, 2 * sunGR)));
+        return a;
     }
 
     /**
@@ -1616,7 +2855,7 @@ public class SolarSystemSimulation extends JPanel
      */
     private void drawMilkyWayBackdrop(Graphics2D g2, int w, int h, double f, StarCatalog cat) {
         int bw = Math.max(1, w / 4), bh = Math.max(1, h / 4);
-        String key = bw + "x" + bh + ":" + (float) viewYawRad + ":" + (float) viewPitchRad + ":" + (float) f;
+        String key = bw + "x" + bh + ":" + (float) viewYawRad + ":" + (float) viewPitchRad + ":" + (float) viewRollRad + ":" + (float) f;
         if (!key.equals(mwBackdropKey) || mwBackdrop == null) {
             mwBackdropKey = key;
             mwBackdrop = new BufferedImage(bw, bh, BufferedImage.TYPE_INT_ARGB);
@@ -1626,6 +2865,10 @@ public class SolarSystemSimulation extends JPanel
                 for (int x = 0; x < bw; x++) {
                     // View ray (xv, sd, zv = −focal) → world direction (inverse of skyToScreen's rotation).
                     double xv = -(x + 0.5 - cx), sd = y + 0.5 - cy, zv = -fs;   // un-flip screen x (see skyToScreen)
+                    if (viewSinR != 0) {                                      // un-roll
+                        double xs = -xv, r = xs * viewCosR - sd * viewSinR;
+                        sd = xs * viewSinR + sd * viewCosR; xv = -r;
+                    }
                     double yr = sd * viewCosP + zv * viewSinP;
                     double wz = -sd * viewSinP + zv * viewCosP;
                     double wx = xv * viewCosY + yr * viewSinY;
@@ -1647,33 +2890,6 @@ public class SolarSystemSimulation extends JPanel
 
     private static int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-    /**
-     * Makes the Sun read as a glowing body rather than a disc pasted on a glow. Two layers go on
-     * top of the drawn disc: (1) limb darkening — the real photosphere's edge is seen through
-     * cooler, higher gas, so it is dimmer and redder (about 40% of the centre brightness in visible
-     * light); (2) a bloom that starts inside the limb and fades out past it, the way a camera or
-     * eye spreads a very bright source, so the disc edge dissolves into the surrounding corona.
-     */
-    private void drawSunLimbAndBloom(Graphics2D g2, double cx, double cy, double r) {
-        Paint old = g2.getPaint();
-        // Limb darkening: transparent over the middle of the disc, warm shadow toward the edge.
-        g2.setPaint(new RadialGradientPaint(new Point2D.Double(cx, cy), (float) r,
-                new float[]{0f, 0.55f, 0.8f, 0.93f, 1f},
-                new Color[]{new Color(120, 40, 0, 0), new Color(120, 40, 0, 0), new Color(130, 45, 0, 45),
-                            new Color(140, 50, 5, 95), new Color(150, 60, 10, 130)}));
-        g2.fill(new Ellipse2D.Double(cx - r, cy - r, 2 * r, 2 * r));
-        // Bloom across the limb.
-        double br = Math.max(r * 1.9, r + 22);
-        float in = (float) (0.86 * r / br), edge = (float) (r / br);
-        float out1 = edge + (1 - edge) * 0.18f, out2 = edge + (1 - edge) * 0.5f;
-        g2.setPaint(new RadialGradientPaint(new Point2D.Double(cx, cy), (float) br,
-                new float[]{0f, in, edge, out1, out2, 1f},
-                new Color[]{new Color(255, 236, 190, 0), new Color(255, 236, 190, 0), new Color(255, 226, 170, 150),
-                            new Color(255, 205, 130, 85), new Color(255, 170, 80, 25), new Color(255, 150, 60, 0)}));
-        g2.fill(new Ellipse2D.Double(cx - br, cy - br, 2 * br, 2 * br));
-        g2.setPaint(old);
-    }
-
     @Override
     protected void paintComponent(Graphics g) {
         super.paintComponent(g);
@@ -1685,7 +2901,13 @@ public class SolarSystemSimulation extends JPanel
 
         int cx = getWidth() / 2, cy = getHeight() / 2;
         pendingLabels.clear();   // collected during this paint, placed non-overlapping at the end
+        gpuFrame = null;         // (a frame cut short by an exception is dropped)
+        if (meterCleared != meterFrame) {             // the first strip of a new frame (see meterFrame)
+            meterCleared = meterFrame;
+            synchronized (meterSums) { meterSums[0] = meterSums[1] = meterSums[2] = 0; }
+        }
 
+        lastPaint3D = !earthExplorerActive && !skyViewActive;
         // Google-Earth-style surface explorer takes over the whole canvas when active.
         if (earthExplorerActive) { drawEarthExplorer(g2); return; }
         // The planetarium likewise takes over the canvas.
@@ -1695,42 +2917,54 @@ public class SolarSystemSimulation extends JPanel
             return;
         }
 
-        // Deep-space background + starfield
-        drawStarfield(g2, getWidth(), getHeight());
-
-        // Draw Sun at origin in world coordinates, offset by barycenter
-        double sunWorldX = sunBarycenterX;  // Apply barycenter offset for Sun motion
-        double sunWorldY = sunBarycenterY;  // Apply barycenter offset for Sun motion
-        double sunR = SUN_RADIUS_M * perspScaleAt(sunWorldX, sunWorldY, 0);
+        // The Sun on screen (at the origin, offset by the barycentre), and the exposure the
+        // view takes from it: both are needed before anything is drawn.
+        double sunWorldX = sunBarycenterX;
+        double sunWorldY = sunBarycenterY;
+        double sunR = discRadiusPx(SUN_RADIUS_M, sunWorldX, sunWorldY, 0);
         boolean sunVisible = inFront(sunWorldX, sunWorldY, 0);   // behind the camera when zoomed onto a day-side
         double sunCX = projX(sunWorldX, sunWorldY, 0);
         double sunCY = projY(sunWorldX, sunWorldY, 0);
         double sunXpix = sunCX - sunR;
         double sunYpix = sunCY - sunR;
+        bodyAdapt = cinematicFrame ? 1 : bodyAdaptation();
+        double bodyAdapt0 = bodyAdapt;
+        if (autoWeight > 0) bodyAdapt = Math.pow(bodyAdapt, 1 - autoWeight);   // a metered exposure takes its place
+        // In a lesson the Sun, when it is shown resolved, is the subject: the meter reads it
+        // wherever it is on the stage, so its disc shows its surface rather than a glare. Only
+        // on the stage: a Sun off the screen (beside a crescent Moon seen from Earth) is not
+        // looked at, and an intro is exposed as a camera would be, with the Sun as glare.
+        sunAdapt = cinematicFrame || !sunVisible || !shadingEnabled ? 1
+                : lessonActive() && shot == null && sunR >= LESSON_SUN_METER_R
+                        && discScreenArea(sunCX, sunCY, sunR, getWidth(), getHeight()) > 0 ? SUN_METER_TARGET / SolarDisc.RADIANCE
+                : sunAdaptation(sunCX, sunCY, sunR, getWidth(), getHeight());
+        restExposure = bodyAdapt0 * sunAdapt;   // the view's own, before a meter weighs in
+        if (autoWeight > 0) sunAdapt = Math.pow(sunAdapt, 1 - autoWeight);
+        sunGlare = sunVisible && shadingEnabled;
+        sunDisc = sunVisible && sunR >= 1;
+        sunSphere = false;
+        sunGX = sunCX; sunGY = sunCY; sunGR = sunR;
+        sunOccluders.clear();
+        System.arraycopy(viewDir(sunCX, sunCY), 0, sunDir, 0, 3);
+        sunAlphaEye = sunR > 0 ? Math.asin(Math.min(1, 1 / lensFor(sunCX, sunCY, sunR).k)) : 0;
 
-        // Broad outer halo behind the Sun: a smooth, roughly 1/r-like falloff (many stops, so no
-        // visible ring) that reaches well past the disc.
-        double glowR = Math.max(sunR * 5.0, sunR + 60);
-        if (sunVisible) {
-            float f1 = (float) (sunR / glowR);
-            RadialGradientPaint sunGlow = new RadialGradientPaint(
-                    new Point2D.Double(sunCX, sunCY), (float) glowR,
-                    new float[]{0f, f1, f1 + (1 - f1) * 0.12f, f1 + (1 - f1) * 0.35f, f1 + (1 - f1) * 0.65f, 1f},
-                    new Color[]{new Color(255, 214, 140, 200), new Color(255, 200, 120, 170),
-                                new Color(255, 170, 80, 95), new Color(255, 150, 60, 38),
-                                new Color(255, 140, 50, 12), new Color(255, 140, 40, 0)});
-            Paint oldGlow = g2.getPaint();
-            g2.setPaint(sunGlow);
-            g2.fill(new Ellipse2D.Double(sunCX - glowR, sunCY - glowR, 2 * glowR, 2 * glowR));
-            g2.setPaint(oldGlow);
-        }
+        // The bodies go to the GPU, if it is on: the sky into its canvas, the rest of the scene
+        // into an overlay laid over the bodies at the end (see beginGpuFrame).
+        g2 = beginGpuFrame(g2);
+
+        // Deep-space background + starfield.
+        drawStarfield(g2, getWidth(), getHeight());
+
+        // From here on the scene paints into the GPU frame's overlay.
+        g2 = toGpuOverlay(g2);
 
         // Sun body: textured (emissive, slow equatorial spin) when a map exists,
         // otherwise a hot-core radial gradient.
         Paint oldPaint = g2.getPaint();
         boolean sunTextured = sunVisible && sunR > 2 && drawTexturedSphere(g2, "sun", sunCX, sunCY, sunR,
                 obliquityPole(0.0), spinAngle(SUN_ROTATION_H), true, 0, 0, 1);   // emissive: light direction unused
-        if (sunVisible && !sunTextured) {
+        sunSphere = sunTextured && shadingEnabled;
+        if (sunVisible && !sunTextured && !(shadingEnabled && sunR <= 2)) {   // (a point Sun is drawn with its glare)
             g2.setPaint(new RadialGradientPaint(
                     new Point2D.Double(sunCX - sunR * 0.25, sunCY - sunR * 0.25), (float) Math.max(1.0, sunR),
                     new float[]{0f, 0.6f, 1f},
@@ -1738,14 +2972,18 @@ public class SolarSystemSimulation extends JPanel
             g2.fill(new Ellipse2D.Double(sunXpix, sunYpix, 2*sunR, 2*sunR));
             g2.setPaint(oldPaint);
         }
-        if (sunVisible && sunR > 1.5) drawSunLimbAndBloom(g2, sunCX, sunCY, sunR);
+
+        // Lines in the scene (belts, ice lines, orbits) stop at the Sun's disc.
+        Shape sceneClip = g2.getClip(), sunClip = clipOutSun(g2);
 
         // Draw asteroid belt and Kuiper belt as rings
+        if (sunClip != null) g2.setClip(sunClip);
         drawAsteroidBeltRing(g2, cx, cy);
         drawKuiperBeltRing(g2, cx, cy);
 
         // Draw ice lines
         drawIceLines(g2, cx, cy);
+        if (sunClip != null) g2.setClip(sceneClip);
 
         // Draw planets and moons, far side first so nearer bodies occlude farther ones
         // (painter's algorithm) — the depth cue that makes the tilted view read as 3-D.
@@ -1765,21 +3003,25 @@ public class SolarSystemSimulation extends JPanel
             if (!inFront(worldX, worldY, worldZ)) {           // behind the camera (zoomed in elsewhere)...
                 if (MOON_NAMES[i].length > 0 && currentZoom > 10) {   // ...but its moons may be right in view
                     double dS = Math.sqrt(planetX[i] * planetX[i] + planetY[i] * planetY[i] + planetZ[i] * planetZ[i]);
-                    drawMoonBodies(g2, i, worldX, worldY, worldZ, 0, 0, 0, dS > 1e-3 ? SUN_RADIUS_M / dS : 0, false);
+                    drawMoonBodies(g2, i, worldX, worldY, worldZ, 0, 0, 0, dS > 1e-3 ? SUN_RADIUS_M / dS : 0, false, 0);
                 }
                 continue;
             }
             double px = projX(worldX, worldY, worldZ);
             double py = projY(worldX, worldY, worldZ);
-            double pr = RADIUS_M[i] * perspScaleAt(worldX, worldY, worldZ);   // true physical scale under perspective
+            double pr = discRadiusPx(RADIUS_M[i], worldX, worldY, worldZ);   // its true outline under perspective
             // In a lesson the planets are the demonstration, so never let one shrink below a few
             // pixels (at orbit scale a true-size planet is far smaller than a pixel).
+            double truePr = pr;
             if (lessonActive()) pr = Math.max(pr, i == EARTH_INDEX ? 6.0 : 5.0);
-            // Sun→planet light: exact view-frame direction for the sphere/eclipse geometry,
-            // and a screen-space direction for the flat atmosphere-limb glow.
+            // Its sunlight, by its distance from the Sun; a planet enlarged into a symbol for a
+            // lesson is lit as at 1 AU, as all symbols are.
+            double irr = pr > truePr ? 1 : irradianceAt(worldX, worldY, worldZ);
+            // Its map's calibration to its measured albedo (a symbol shows its map as it is).
+            // (Only for a body drawn as a disc or a point: finding it loads the map.)
+            double gain = pr > truePr || !(pr > 2 || skyCamera) ? 1 : planetGain(i, planetMapKey(i));
+            // Sun→planet light: exact view-frame direction for the sphere, eclipse and atmosphere.
             double[] pL = viewLight(worldX, worldY, worldZ);
-            double[] pLightDir = worldDirToScreen(sunBarycenterX - worldX, sunBarycenterY - worldY, -worldZ);
-            double pLightDx = pLightDir[0], pLightDy = pLightDir[1];
             // Sun's angular radius (radians) as seen from this planet, from its true heliocentric
             // distance. This is what sizes an eclipse: the Moon's umbra shrinks to a thin track
             // because the Moon and Sun subtend almost the same angle from Earth.
@@ -1790,7 +3032,10 @@ public class SolarSystemSimulation extends JPanel
             // Draw orbit (respect visibility toggle). drawOrbitRing culls by the ring's true
             // projected bounding box and returns whether it is on screen, so a tilted/zoomed-in
             // orbit stays visible instead of being wrongly hidden.
-            if (showPlanetOrbits && drawOrbitRing(g2, i)) {
+            if (sunClip != null) g2.setClip(sunClip);
+            boolean orbitShown = showPlanetOrbits && drawOrbitRing(g2, i);
+            if (sunClip != null) g2.setClip(sceneClip);
+            if (orbitShown) {
                 // Perihelion (E=0) and aphelion (E=π) of the current inclined ellipse,
                 // projected through the same 3-D transform as the orbit ring.
                 if (showPerihelionAphelion) {
@@ -1891,12 +3136,22 @@ public class SolarSystemSimulation extends JPanel
                 if (pOccN == 0) pOcc = null;
             }
 
+            // The planet's atmosphere (Rayleigh and aerosol scattering, see Atmosphere), shaded
+            // with the body in the same pass.
+            Atmosphere atmo = showAtmosphere && shadingEnabled && pr > 2 ? Atmosphere.forPlanet(i) : null;
+
+            // Moons beyond the planet first, so its disc and air lie over them (the nearer ones
+            // are drawn after it, below).
+            if (MOON_NAMES[i].length > 0 && currentZoom > 10)
+                drawMoonBodies(g2, i, worldX, worldY, worldZ, px, py, pr, sunAngR, true, -1);
+
             String texKey = NAMES[i].toLowerCase();
             boolean textured = false;
             if (pr > 2 && hasTexture(texKey)) {
+                nextIrr = irr; nextGain = gain;
                 if (i == 5) {   // Saturn: raytraced sphere + textured ring + mutual shadows
                     textured = drawSaturn(g2, px, py, pr, planetSpin(i),
-                            !shadingEnabled, showRings, pL[0], pL[1], pL[2]);
+                            !shadingEnabled, showRings, pL[0], pL[1], pL[2], atmo, sunAngR);
                 } else {
                     // Spin anchored to the body's real orientation: Earth is phase-locked to the
                     // wall clock, the other planets to their IAU prime-meridian model, so the
@@ -1904,7 +3159,8 @@ public class SolarSystemSimulation extends JPanel
                     double spin = planetSpin(i);
                     textured = drawTexturedSphere(g2, texKey, px, py, pr,
                             planetPole(i), spin,
-                            !shadingEnabled, pL[0], pL[1], pL[2], pOcc, pOccN, sunAngR);
+                            !shadingEnabled, pL[0], pL[1], pL[2], pOcc, pOccN, sunAngR, atmo,
+                            REGOLITH[i], null);
                 }
             }
             if (!textured) {
@@ -1917,21 +3173,19 @@ public class SolarSystemSimulation extends JPanel
                 boolean flatShaded = false;
                 if (shadingEnabled && pr > 2) {
                     String flatKey = ensureFlatTexture(COLORS[i].getRGB());
+                    nextIrr = irr; nextGain = gain;
                     flatShaded = drawTexturedSphere(g2, flatKey, px, py, pr,
                             planetPole(i), planetSpin(i),
-                            false, pL[0], pL[1], pL[2], pOcc, pOccN, sunAngR);
+                            false, pL[0], pL[1], pL[2], pOcc, pOccN, sunAngR, atmo,
+                            REGOLITH[i], null);
                 }
-                if (!flatShaded) {
+                if (!flatShaded && skyCamera && shadingEnabled && pr > 0) {   // photographed: a point of its true light
+                    drawPointBody(g2, hasTexture(texKey) ? texKey : ensureFlatTexture(COLORS[i].getRGB()),
+                            px, py, pr, pL[0], pL[1], pL[2], REGOLITH[i], irr * gain);
+                } else if (!flatShaded) {
                     g2.setColor(COLORS[i]);
                     g2.fill(planetEllipse);
                 }
-            }
-
-            // Atmospheric limb glow, layered on top of the body so it haloes the rim.
-            if (showAtmosphere && shadingEnabled && pr > 2
-                    && i < ATMO_RGB.length && ATMO_RGB[i] != null) {
-                drawAtmosphere(g2, px, py, pr, pLightDx, pLightDy,
-                        ATMO_RGB[i], ATMO_STRENGTH[i], ATMO_HEIGHT[i]);
             }
 
             // Light-time view: a hollow marker where the body really is now, joined to where it
@@ -1967,7 +3221,9 @@ public class SolarSystemSimulation extends JPanel
             if (MOON_NAMES[i].length > 0) {
                 // Moon orbit rings: trace the SAME 3-D inclined orbit the moon body follows, so the
                 // moon sits exactly on its ring and the ring shows its real orbital tilt.
-                if (currentZoom > ORBIT_VISIBLE_ZOOM) for (int m = 0; m < MOON_A_M[i].length; m++) {
+                if (currentZoom > ORBIT_VISIBLE_ZOOM && (!(cinematicFrame || shot != null) || showPlanetOrbits))
+                for (int m = 0; m < MOON_A_M[i].length; m++) {
+                    if (!moonRingMayShow(i, m, worldX, worldY, worldZ)) continue;
                     int seg = orbitSegments(MOON_A_M[i][m]);
                     Path2D.Double mpath = new Path2D.Double();
                     boolean pen = false;
@@ -1987,7 +3243,7 @@ public class SolarSystemSimulation extends JPanel
                 }
 
                 // Draw moon bodies (only when zoomed in)
-                if (currentZoom > 10) drawMoonBodies(g2, i, worldX, worldY, worldZ, px, py, pr, sunAngR, true);
+                if (currentZoom > 10) drawMoonBodies(g2, i, worldX, worldY, worldZ, px, py, pr, sunAngR, true, 1);
             }
         }
 
@@ -2003,13 +3259,32 @@ public class SolarSystemSimulation extends JPanel
 
         // Spacecraft: trails and markers of the playing mission (and of any craft in flight),
         // and the planner's transfer arc.
-        if (!lessonActive()) {
+        if (!lessonActive() && !((cinematicFrame || shot != null) && !showLabels)) {   // spacecraft markers go with the labels
             missionPlayer.paintScene(g2);
             if (transferPlanner != null && transferPlanner.isVisible()) transferPlanner.paintScene(g2);
         }
 
+        // The scene is complete: draw its bodies and lay the overlay over them.
+        g2 = endGpuFrame(g2);
+
+        // The Sun's glare, over the finished scene (or, when its disc is under two pixels
+        // across, the Sun itself as a point).
+        if (sunGlare) drawSunGlare(g2);
+
         // Place all collected body labels in one non-overlapping pass (over every body).
         drawPendingLabels(g2);
+        if (cinematicFrame) {
+            if (cinema != null) cinema.paint(g2, getWidth(), getHeight());
+            return;
+        }
+        drawNotice(g2);
+
+        // A shot in place: the scene alone, its title card and how to take the view back.
+        if (shot != null) {
+            if (lessonActive()) lessonStudio.paintOverlay(g2, getWidth(), getHeight());   // (subtitles in present mode)
+            paintShotCard(g2);
+            return;
+        }
 
         // During a lesson its annotations and readouts take the place of the sim's own HUD panels.
         if (lessonActive()) {
@@ -2592,32 +3867,115 @@ public class SolarSystemSimulation extends JPanel
     private boolean drawOrbitRing(Graphics2D g2, int i) {
         double a = oscA[i];
         int seg = orbitSegments(a);
+        double[] coef = orbitCoefficients(i);
+        int W = getWidth(), H = getHeight();
+        double m = 48;
         double minX = 1e18, minY = 1e18, maxX = -1e18, maxY = -1e18;
         // Build the ring as a projected polyline, lifting the pen across any arc that falls
         // behind the camera (which happens once you dolly inside the orbit) so it never wraps
         // to a garbage line. Bounding box is taken over the visible arc only.
-        Path2D.Double path = new Path2D.Double();
+        //
+        // Zoomed in, the ring needs thousands of points to stay smooth but only a short arc of
+        // it is on screen. So the ring is first sampled coarsely, on every k-th point of the
+        // same grid, and only the coarse spans that can reach the screen are filled in with
+        // the fine points between them. A span is skipped only when both its ends are in front
+        // of the camera and its box, grown by its own chord length (far more than the arc can
+        // bow away from its chord over 1/256 of an orbit), stays out of the view and its
+        // margin. The fine points that are drawn are exactly the ones the full ring would use.
+        int k = Math.max(1, seg / 256);
+        Path2D.Double path = new Path2D.Double(Path2D.WIND_NON_ZERO, Math.min(seg + 2, 4096));
+        double[] pt = new double[3];
         boolean pen = false, any = false;
-        for (int j = 0; j <= seg; j++) {
-            double E = 2 * Math.PI * j / seg;
-            double[] w = planetOrbitPoint(i, E);                 // {wx, wy, wz} heliocentric
-            double wx = w[0] + sunBarycenterX, wy = w[1] + sunBarycenterY, wz = w[2];
-            if (!inFront(wx, wy, wz)) { pen = false; continue; }
-            double sx = projX(wx, wy, wz), sy = projY(wx, wy, wz);
-            if (sx < minX) minX = sx; if (sx > maxX) maxX = sx;
-            if (sy < minY) minY = sy; if (sy > maxY) maxY = sy;
-            if (!pen) { path.moveTo(sx, sy); pen = true; } else path.lineTo(sx, sy);
-            any = true;
+        double px0 = 0, py0 = 0; boolean in0 = false;
+        for (int j0 = 0; j0 <= seg; j0 += k) {
+            int j1 = Math.min(j0 + k, seg);
+            if (j0 == 0) {                                   // first coarse point
+                in0 = orbitScreenPoint(coef, 2 * Math.PI * 0 / seg, pt);
+                px0 = pt[0]; py0 = pt[1];
+            }
+            if (j1 == j0) {                                  // the closing point when k divides seg
+                if (j0 == 0) {                               // (a ring of a single point: seg == 0)
+                    if (in0) { path.moveTo(px0, py0); any = true; minX = maxX = px0; minY = maxY = py0; }
+                }
+                break;
+            }
+            boolean in1 = orbitScreenPoint(coef, 2 * Math.PI * j1 / seg, pt);
+            double px1 = pt[0], py1 = pt[1];
+            boolean refine = true;
+            if (in0 && in1) {
+                double grow = Math.hypot(px1 - px0, py1 - py0);
+                double lo = Math.min(px0, px1) - grow, hi = Math.max(px0, px1) + grow;
+                double tp = Math.min(py0, py1) - grow, bt = Math.max(py0, py1) + grow;
+                refine = !(hi < -m || lo > W + m || bt < -m || tp > H + m);
+                // The skipped span still counts toward the ring's extent, through its ends.
+                for (int e = 0; e < 2 && !refine; e++) {
+                    double sx = e == 0 ? px0 : px1, sy = e == 0 ? py0 : py1;
+                    if (sx < minX) minX = sx; if (sx > maxX) maxX = sx;
+                    if (sy < minY) minY = sy; if (sy > maxY) maxY = sy;
+                    any = true;
+                }
+            }
+            if (refine) {
+                for (int j = j0; j <= j1; j++) {
+                    if (j == j0 && j0 > 0 && pen) continue;      // already placed as the previous span's end
+                    boolean in;
+                    double sx, sy;
+                    if (j == j0) { in = in0; sx = px0; sy = py0; }
+                    else if (j == j1) { in = in1; sx = px1; sy = py1; }
+                    else { in = orbitScreenPoint(coef, 2 * Math.PI * j / seg, pt); sx = pt[0]; sy = pt[1]; }
+                    if (!in) { pen = false; continue; }
+                    if (sx < minX) minX = sx; if (sx > maxX) maxX = sx;
+                    if (sy < minY) minY = sy; if (sy > maxY) maxY = sy;
+                    if (!pen) { path.moveTo(sx, sy); pen = true; } else path.lineTo(sx, sy);
+                    any = true;
+                }
+            } else {
+                pen = false;                                 // the next drawn span starts a new run
+            }
+            px0 = px1; py0 = py1; in0 = in1;
         }
         if (!any) return false;
         // Cull by the ring's TRUE projected bounding box (tilt/yaw-aware), so a foreshortened,
         // zoomed-in orbit is not wrongly hidden — the bug the old Sun-radius test had under tilt.
-        double m = 48;
-        if (maxX < -m || minX > getWidth() + m || maxY < -m || minY > getHeight() + m) return false;
+        if (maxX < -m || minX > W + m || maxY < -m || minY > H + m) return false;
 
         g2.setStroke(new BasicStroke(1f));
         g2.setColor(getOrbitColor(i));
         g2.draw(path);
+        return true;
+    }
+
+    /**
+     * Planet {@code i}'s current osculating ellipse as the constants of {@link #keplerXYZ}
+     * (the rotation into world axes and the shift onto the planet's true position), so a ring
+     * of thousands of points costs one cos and one sin per point:
+     * {a, e, b, x←xr, x←yr, y←xr, y←yr, z←xr, z←yr, shiftX, shiftY, shiftZ} in world axes.
+     */
+    private double[] orbitCoefficients(int i) {
+        double a = oscA[i], e = oscE[i], incl = oscI[i], Omega = oscNode[i], varpi = oscVarpi[i];
+        double b = a * Math.sqrt(1 - e * e);
+        double omega = varpi - Omega;
+        double cO = Math.cos(Omega), sO = Math.sin(Omega);
+        double cw = Math.cos(omega), sw = Math.sin(omega);
+        double ci = Math.cos(incl), si = Math.sin(incl);
+        double exX = (cO * cw - sO * sw * ci), exY = (-cO * sw - sO * cw * ci);
+        double eyX = (sO * cw + cO * sw * ci), eyY = (-sO * sw + cO * cw * ci);
+        double ezX = (sw * si), ezY = (cw * si);
+        // eclToWorld: world = {ye, −xe, ze}
+        return new double[]{ a, e, b, eyX, eyY, exX, exY, ezX, ezY,
+                oscShift[3 * i], oscShift[3 * i + 1], oscShift[3 * i + 2] };
+    }
+
+    /**
+     * Screen position of the orbit point at eccentric anomaly {@code E} into {@code out[0..1]};
+     * false if it is behind the camera. Same arithmetic as {@link #planetOrbitPoint}.
+     */
+    private boolean orbitScreenPoint(double[] c, double E, double[] out) {
+        double xr = c[0] * (Math.cos(E) - c[1]), yr = c[2] * Math.sin(E);
+        double ye = c[3] * xr + c[4] * yr, xe = c[5] * xr + c[6] * yr, ze = c[7] * xr + c[8] * yr;
+        double wx = ye + c[9] + sunBarycenterX, wy = -xe + c[10] + sunBarycenterY, wz = ze + c[11];
+        if (!inFront(wx, wy, wz)) return false;
+        out[0] = projX(wx, wy, wz); out[1] = projY(wx, wy, wz);
         return true;
     }
 
@@ -2763,6 +4121,7 @@ public class SolarSystemSimulation extends JPanel
 
     /** Place every body at its state {@code secs} seconds after J2000 (see {@link #goToDate}). */
     void goToSimTime(double secs) {
+        glideTarget = Double.NaN;                // a jump ends any glide
         simTimeSec = secs;
         // A jump of centuries means integrating that far from the nearest cached checkpoint
         // (~0.4 s per century the first time); show a busy cursor meanwhile.
@@ -2812,12 +4171,16 @@ public class SolarSystemSimulation extends JPanel
      * at UTC sim time {@code simSec} — planets at their own centres, minor bodies as integrated —
      * followed by the Sun's position relative to the Solar-System barycentre (3 more doubles, AU).
      */
-    static double[] ephemerisStates(double simSec) {
+    static double[] ephemerisStates(double simSec) { return ephemerisStates(simSec, null); }
+
+    /** As {@link #ephemerisStates(double)}, also copying the massive bodies' system-barycentre states into {@code bary}. */
+    static double[] ephemerisStates(double simSec, double[] bary) {
         int n = NBodyEphemeris.N_BODIES;
         double[] s = new double[6 * n + 3];
         NBodyEphemeris.shared().heliocentric(Astro.ttSeconds(simSec), s);
         double[] sun = NBodyEphemeris.sunBarycentric(s);   // from the barycentres, before re-centring
         System.arraycopy(sun, 0, s, 6 * n, 3);
+        if (bary != null) System.arraycopy(s, 0, bary, 0, 6 * NBodyEphemeris.N_MASSIVE);
         for (int i = 0; i < NAMES.length; i++) toPlanetCentre(s, i, simSec);
         return s;
     }
@@ -2890,7 +4253,7 @@ public class SolarSystemSimulation extends JPanel
      * speeds and osculating elements, the minor bodies, and the Sun's barycentric offset.
      */
     void updateEphemeris() {
-        double[] s = ephemerisStates(simTimeSec);
+        double[] s = ephemerisStates(simTimeSec, ephemBary);
         ephem = s;
         double ex = s[12], ey = s[13], ez = s[14];
         for (int i = 0; i < NAMES.length; i++) {
@@ -2907,11 +4270,13 @@ public class SolarSystemSimulation extends JPanel
             planetDistM[i] = Math.sqrt(s[o] * s[o] + s[o + 1] * s[o + 1] + s[o + 2] * s[o + 2]) * AU;
             double v = Math.sqrt(s[o + 3] * s[o + 3] + s[o + 4] * s[o + 4] + s[o + 5] * s[o + 5]);
             planetSpeedKmS[i] = v * AU / DAY / 1000.0;
-            double mu = NBodyEphemeris.GM_SUN + NBodyEphemeris.GM[i];
-            double[] el = NBodyEphemeris.elements(mu, s[o], s[o + 1], s[o + 2], s[o + 3], s[o + 4], s[o + 5]);
+            double[] el = jacobiElements(ephemBary, i);
+            double mu = el[7];
             oscA[i] = el[0] * AU; oscE[i] = el[1]; oscI[i] = el[2]; oscNode[i] = el[3];
             oscVarpi[i] = el[4]; oscM[i] = el[5]; oscEanom[i] = el[6];
             oscPeriodY[i] = 2 * Math.PI * Math.sqrt(el[0] * el[0] * el[0] / mu) / 365.25;
+            double[] k = keplerXYZ(oscA[i], oscE[i], oscEanom[i], oscI[i], oscNode[i], oscVarpi[i]);
+            oscShift[3 * i] = trueX[i] - k[0]; oscShift[3 * i + 1] = trueY[i] - k[1]; oscShift[3 * i + 2] = trueZ[i] - k[2];
         }
         for (SmallBody sb : smallBodies) {
             sb.update(s);
@@ -2927,9 +4292,45 @@ public class SolarSystemSimulation extends JPanel
         computeBarycenter();
     }
 
+    /** What {@link #updateEphemeris} depends on: the clock, the light-time view, the Sun's frame and the minor-body list. */
+    private long ephemerisKey() {
+        long h = Double.doubleToLongBits(simTimeSec);
+        h = h * 31 + (apparentPositions ? 1 : 0);
+        h = h * 31 + (barycentricFrame ? 1 : 0);
+        h = h * 31 + System.identityHashCode(smallBodies) * 31L + smallBodies.size();
+        return h;
+    }
+    private long lastEphemerisKey = Long.MIN_VALUE;
+
     /** Point at eccentric anomaly {@code E} on planet {@code i}'s current osculating orbit (world, m, heliocentric). */
     private double[] planetOrbitPoint(int i, double E) {
-        return keplerXYZ(oscA[i], oscE[i], E, oscI[i], oscNode[i], oscVarpi[i]);
+        double[] p = keplerXYZ(oscA[i], oscE[i], E, oscI[i], oscNode[i], oscVarpi[i]);
+        p[0] += oscShift[3 * i]; p[1] += oscShift[3 * i + 1]; p[2] += oscShift[3 * i + 2];
+        return p;
+    }
+
+    /**
+     * Osculating elements of planet {@code i}'s system barycentre in Jacobi coordinates: relative
+     * to the centre of mass of the Sun and every massive body inside its orbit, under their
+     * combined GM plus its own. Elements of the planet's centre about the Sun wobble with its
+     * moons (Earth's a by ±0.001 AU every month, Pluto's by ±0.5 AU every 6.4 days) and, past
+     * Jupiter, with the Sun's own swing around Jupiter (Neptune's a by ±0.05 AU); these change
+     * only as the planets really pull on each other. {a, e, i, Ω, ϖ, M, E, μ} in
+     * {@link NBodyEphemeris#elements}' units.
+     */
+    private static double[] jacobiElements(double[] bary, int i) {
+        double m0 = NBodyEphemeris.GM_SUN;
+        double[] cm = new double[6];
+        for (int j = 0; j < NAMES.length; j++)
+            if (A_METERS[j] < A_METERS[i]) {
+                for (int c = 0; c < 6; c++) cm[c] += NBodyEphemeris.GM[j] * bary[6 * j + c];
+                m0 += NBodyEphemeris.GM[j];
+            }
+        double[] x = new double[6];
+        for (int c = 0; c < 6; c++) x[c] = bary[6 * i + c] - cm[c] / m0;
+        double mu = m0 + NBodyEphemeris.GM[i];
+        double[] el = NBodyEphemeris.elements(mu, x[0], x[1], x[2], x[3], x[4], x[5]);
+        return new double[]{ el[0], el[1], el[2], el[3], el[4], el[5], el[6], mu };
     }
 
     /** Newton solve of Kepler's equation M = E - e sinE for the eccentric anomaly E. */
@@ -3355,23 +4756,37 @@ public class SolarSystemSimulation extends JPanel
         viewPitchRad = p;
         viewCosP = Math.cos(p);
         viewSinP = Math.sin(p);
-        invalidateSphereGeometry();   // the sphere body frame depends on the view orientation
     }
 
     /** Set the view yaw/azimuth (radians, wrapped) and refresh cached cos/sin. */
+    void setViewRoll(double rad) {
+        if (rad == viewRollRad) return;
+        viewRollRad = rad;
+        viewCosR = Math.cos(rad);
+        viewSinR = rad == 0 ? 0 : Math.sin(rad);
+    }
+
     private void setViewYaw(double rad) {
         double y = rad % (2 * Math.PI);
         if (y == viewYawRad) return;
         viewYawRad = y;
         viewCosY = Math.cos(y);
         viewSinY = Math.sin(y);
-        invalidateSphereGeometry();   // yaw turns the globe to a new face, so the baked geometry is stale
     }
 
-    /** Drop the cached sphere/ring geometry so it is rebuilt for the new view orientation. */
-    private void invalidateSphereGeometry() {
-        geomCache.clear();
-        ringGeom = null;
+    /** Rows {@code [y0, y1)} of a raster job, run in parallel bands when the raster is big enough to be worth it. */
+    interface RowJob { void rows(int y0, int y1); }
+
+    static void parallelRows(int y0, int y1, int pixelsPerRow, RowJob job) {
+        int rows = y1 - y0;
+        long work = (long) rows * Math.max(1, pixelsPerRow);
+        int threads = Math.min(Runtime.getRuntime().availableProcessors(), rows / 8);
+        if (work < 40_000 || threads < 2) { job.rows(y0, y1); return; }
+        int bands = threads * 3;                     // a few bands per core balances uneven rows (disc edges)
+        java.util.stream.IntStream.range(0, bands).parallel().forEach(b -> {
+            int a = y0 + (int) ((long) rows * b / bands), z = y0 + (int) ((long) rows * (b + 1) / bands);
+            if (z > a) job.rows(a, z);
+        });
     }
 
     // ===================== Earth Explorer ("Google Earth" mode) =====================
@@ -3392,7 +4807,7 @@ public class SolarSystemSimulation extends JPanel
         double wx = planetX[EARTH_INDEX] + sunBarycenterX;
         double wy = planetY[EARTH_INDEX] + sunBarycenterY;
         double wz = planetZ[EARTH_INDEX];
-        return RADIUS_M[EARTH_INDEX] * perspScaleAt(wx, wy, wz);
+        return discRadiusPx(RADIUS_M[EARTH_INDEX], wx, wy, wz);
     }
 
     /**
@@ -3484,10 +4899,12 @@ public class SolarSystemSimulation extends JPanel
         // the globe starts leaning exactly like it did in the solar view, then straightens on descent.
         double[] fr = bodyFrame(planetPole(EARTH_INDEX));   // pole in view space (x right, y up)
         geRoll0 = Math.atan2(fr[0], fr[1]);
-        // Seed the globe at exactly Earth's current on-screen size so the hand-off has no size
-        // pop, then glide in to a comfortable globe framing while the UI fades up.
+        // Seed the explorer's camera at exactly the solar view's distance from Earth, so the globe
+        // keeps its size and perspective through the hand-off, then glide in while the UI fades up.
         double minHalf = Math.min(getWidth(), getHeight()) * 0.5;
-        double entryZoom = minHalf > 0 ? earthScreenRadiusPx() / minHalf : 1.0;
+        double pr = earthScreenRadiusPx(), f = skyFocalPx();
+        double k = pr > 0 ? Math.sqrt(1 + (f / pr) * (f / pr)) : 0;
+        double entryZoom = minHalf > 0 && k > 1 ? geZoomForEye(k) : 1.0;
         geZoom = Math.max(GE_MIN_ZOOM, Math.min(entryZoom, 1.6));
         geTargetZoom = 1.15;
         geTransition = 0.0;
@@ -3501,12 +4918,38 @@ public class SolarSystemSimulation extends JPanel
         earthExplorerActive = false;
         // Match Earth's solar-view size to the globe we were showing, then let auto-zoom glide it
         // back to the normal framing — a smooth zoom-out rather than a jump.
-        double minHalf = Math.min(getWidth(), getHeight()) * 0.5;
-        double matched = geZoom * minHalf / (RADIUS_M[EARTH_INDEX] * METERS_TO_PIXELS);
-        currentZoom = Math.max(0.02, Math.min(matched, 50000));
+        double matched = zoomForEyeDistance(RADIUS_M[EARTH_INDEX] * geEyeK());   // the same eye, in the solar view
+        currentZoom = Math.max(0.02, Math.min(matched, maxManualZoom()));
         autoZoomEnabled = true;         // resume the ordinary followed-Earth framing
         if (cameraFocusIndex == EARTH_INDEX) updateAutoZoomTarget();
         repaint();
+    }
+
+    /** Zoom limit of the free solar view (nothing followed). */
+    static final double FREE_MAX_ZOOM = 50000;
+    /**
+     * Highest zoom the wheel may reach: a followed body until the eye is
+     * {@link #MIN_ALT_RADII} of its radius above the surface; otherwise the free view's limit.
+     * Earth's wheel zoom hands over to the Earth explorer long before this (at a radius of 0.26
+     * window sides), so the explorer's own zoom is unaffected.
+     */
+    double maxManualZoom() {
+        double r = followedRadiusMeters();
+        if (r <= 0) return FREE_MAX_ZOOM;
+        return zoomForEyeDistance(r * (1 + MIN_ALT_RADII));
+    }
+
+    /** The zoom that puts the eye {@code d} metres from the target. */
+    double zoomForEyeDistance(double d) { return focalPx() / (METERS_TO_PIXELS * d); }
+
+    /**
+     * The zoom at which a sphere of radius {@code r} centred on the target shows a disc of
+     * {@code pr} pixels: the eye at {@code r·√(1 + (f/pr)²)} (from {@code pr = f·tan α},
+     * {@code sin α = r/d}).
+     */
+    double zoomForDisc(double r, double pr) {
+        double f = focalPx();
+        return zoomForEyeDistance(r * Math.sqrt(1 + (f / pr) * (f / pr)));
     }
 
     /** Load the full-resolution Earth maps once (uncapped, so higher-res drop-ins add detail). */
@@ -3532,7 +4975,7 @@ public class SolarSystemSimulation extends JPanel
 
     /** Read an equirectangular map at up to {@code maxW} wide into {@code outPix}/{@code outWH}. */
     private boolean loadRawTexture(String fileName, int maxW, int[][] outPix, int[] outWH) {
-        File f = new File("assets/textures/" + fileName);
+        File f = Assets.file("textures/" + fileName);
         if (!f.isFile()) return false;
         try {
             BufferedImage img = ImageIO.read(f);
@@ -3547,7 +4990,7 @@ public class SolarSystemSimulation extends JPanel
                 img = small;
             }
             int w = img.getWidth(), h = img.getHeight();
-            outPix[0] = img.getRGB(0, 0, w, h, null, 0, w);
+            outPix[0] = Pixels.argb(img);
             outWH[0] = w; outWH[1] = h;
             return true;
         } catch (Exception e) {
@@ -3586,6 +5029,26 @@ public class SolarSystemSimulation extends JPanel
         return tex[y * tw + x];
     }
 
+    /**
+     * The explorer's camera: its eye {@code k} Earth radii from the centre, seen through the same
+     * lens as the solar view. {@code geZoom} sets the ground scale straight below the eye —
+     * {@code geZoom · min(W,H)/2} pixels per radian of arc, as the orthographic globe it once was
+     * had at its centre — so the satellite tiles, which take over at that scale, line up. A
+     * pinhole {@code f} pixels deep sees the ground below at {@code f/(k − 1)} pixels per
+     * radian, hence {@code k = 1 + f / (geZoom · min(W,H)/2)}: zooming in brings the eye down
+     * toward the surface, the horizon closing in around the view, until the flat map takes over.
+     */
+    private double geEyeK() { return geEyeK(geZoom); }
+    private double geEyeK(double zoom) {
+        double minHalf = Math.max(1, Math.min(getWidth(), getHeight()) * 0.5);
+        return 1 + focalPx() / (minHalf * zoom);
+    }
+    /** The explorer zoom that puts its eye {@code k} Earth radii from the centre. */
+    private double geZoomForEye(double k) {
+        double minHalf = Math.max(1, Math.min(getWidth(), getHeight()) * 0.5);
+        return focalPx() / ((k - 1) * minHalf);
+    }
+
     /** Render the whole canvas as the Earth explorer globe. */
     private void drawEarthExplorer(Graphics2D g2) {
         int W = getWidth(), H = getHeight();
@@ -3607,9 +5070,15 @@ public class SolarSystemSimulation extends JPanel
         int[] out = ((DataBufferInt) geBuf.getRaster().getDataBuffer()).getData();
 
         double half = Math.min(bw, bh) * 0.5;
-        double Rpx = half * geZoom;                 // globe radius in internal-buffer px
+        double Rpx = half * geZoom;                 // ground scale below the eye, internal-buffer px per radian
         geLastRadiusPx = Rpx;
-        double bcx = bw * 0.5, bcy = bh * 0.5, invR = 1.0 / Rpx;
+        // Perspective (see geEyeK and Lens): the globe's outline, and the lens that maps each
+        // pixel inside it to the point of the ground its ray meets.
+        final Lens geLens = new Lens();
+        geLens.k = geEyeK();
+        geLens.tanA = 1 / Math.sqrt(geLens.k * geLens.k - 1);
+        double discPx = FOCAL_K * bh * geLens.tanA;  // the outline's radius, internal-buffer px
+        double bcx = bw * 0.5, bcy = bh * 0.5, invR = 1.0 / discPx;
 
         double[] sun = earthSunDirGeo();
         double sunX = sun[0], sunY = sun[1], sunZ = sun[2];
@@ -3652,6 +5121,7 @@ public class SolarSystemSimulation extends JPanel
         int[] night = showNightLights ? geNight : null; int nW = geNightW, nH = geNightH;
         int[] cloud = showClouds ? geClouds : null; int cW = geCloudW, cH = geCloudH;
         final double TWO_PI = 2 * Math.PI;
+        final double[] ray = new double[6];
 
         for (int py = 0; py < bh; py++) {
             double y0 = -(py - bcy) * invR;          // north-up (pre-roll)
@@ -3662,7 +5132,9 @@ public class SolarSystemSimulation extends JPanel
                 double y = x0 * sR + y0 * cR;
                 double rr = x * x + y * y;
                 if (rr > 1.0) { out[rowoff + px] = 0x00000000; continue; }
-                double nz = Math.sqrt(1.0 - rr);
+                geLens.ray(x, y, ray);                // where this pixel's ray meets the ground
+                x = ray[0]; y = ray[1];
+                double nz = ray[2];
                 // Earth-fixed unit surface point.
                 double Px = x * easX + y * norX + nz * ctrX;
                 double Py = x * easY + y * norY + nz * ctrY;
@@ -3713,7 +5185,7 @@ public class SolarSystemSimulation extends JPanel
 
         // Soft atmosphere rim while the globe is small enough to see space around it
         // (faded out as the satellite tiles take over, and up during the fly-in).
-        double panelR = Rpx * (double) W / bw;
+        double panelR = discPx * (double) W / bw;
         double pcx = W * 0.5, pcy = H * 0.5;
         int atmA = (int) Math.round(90 * (1 - tileAlpha) * Math.min(1.0, geTransition));
         if (panelR < Math.hypot(W, H) && atmA > 1) {
@@ -3979,7 +5451,7 @@ public class SolarSystemSimulation extends JPanel
         }
         String url = GE_LAYER_URL[layer] + z + "/" + y + "/" + x;   // ArcGIS order is {z}/{y}/{x}
         HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                .header("User-Agent", "AstronomySuite/1.0 (Earth Explorer)")
+                .header("User-Agent", "Orrerium/1.0 (Earth Explorer)")
                 .timeout(Duration.ofSeconds(12))
                 .GET().build();
         HttpResponse<byte[]> resp = tileHttp.send(req, HttpResponse.BodyHandlers.ofByteArray());
@@ -4042,13 +5514,14 @@ public class SolarSystemSimulation extends JPanel
             double la = Math.toRadians(latDeg), lo = Math.toRadians(lonDeg);
             double px = Math.cos(la) * Math.cos(lo), py = Math.cos(la) * Math.sin(lo), pz = Math.sin(la);
             double depth = px * cP * cL + py * cP * sL + pz * sP;
-            if (depth < 0) return null;
+            double k = geEyeK();
+            if (depth < 1 / k) return null;                          // beyond the horizon
             double x = -px * sL + py * cL;                          // · east
             double y = -px * sP * cL - py * sP * sL + pz * cP;      // · north
             double roll = geRoll0 * (1.0 - smoothstep(1.0, GE_GLOBE_MAX, geZoom));
             double cR = Math.cos(roll), sR = Math.sin(roll);
             double x0 = x * cR + y * sR, y0 = -x * sR + y * cR;
-            double R = Math.min(W, H) * 0.5 * geZoom;
+            double R = FOCAL_K * H / (k - depth);                   // the pinhole at the eye
             return new double[]{W * 0.5 + x0 * R, H * 0.5 - y0 * R};
         }
         double zf = mercatorZoomFor(geZoom, geLat, Math.min(W, H) * 0.5);
@@ -4237,44 +5710,68 @@ public class SolarSystemSimulation extends JPanel
      *  Larger = gentler perspective and the camera stays farther back for the same framing,
      *  so distant companions (a planet's moon) stay in front of the camera as you zoom in. */
     private static final double FOCAL_K = 1.6;
-    private double focalPx() { int h = getHeight(); return FOCAL_K * (h > 0 ? h : 1000); }
     /**
-     * Distance (m) from the camera to the target plane. Normally {@code focalPx / (m2px * zoom)},
-     * so the target-plane scale equals the zoom. But when following a body, we never let the eye
-     * dolly closer than the whole followed system's radius — otherwise, zooming in on a planet
-     * puts the eye <em>inside</em> its moons' orbits, and a moon on the near side of its orbit
-     * ends up in front of (or behind) the near plane and gets culled, so it flickers out as it
-     * orbits and vanishes entirely once zoomed past ~4000×. Holding the eye back by the system
-     * radius keeps every moon in front of the camera at any zoom; the planet still fills the frame
-     * because the on-screen scale is set independently (see {@link #perspScale}). The only cost is
-     * a gentler perspective once you are zoomed in tight, which is unnoticeable at that scale. */
+     * The lens's focal length in heights of the frame (FOCAL_K: 34.7° tall); a cinematic sets its
+     * own. {@link #lensFrameH}, when set, is the frame's height in view pixels — the picture
+     * inside the cinema's letterbox bars — so a shot frames the same in any window.
+     */
+    double focalK = FOCAL_K;
+    int lensFrameH = 0;
+    private double focalPx() { int h = lensFrameH > 0 ? lensFrameH : getHeight(); return focalK * (h > 0 ? h : 1000); }
+    /**
+     * Distance (m) from the camera to the target plane: {@code focalPx / (m2px * zoom)}, so the
+     * target-plane scale equals the zoom and the lens never changes. Zooming is a real dolly —
+     * the eye moves toward the target, nearer bodies grow faster than farther ones, moons swing
+     * past and out of view as you close in, and the stars, being at infinity, keep their size.
+     * (The eye used to be held outside a followed body's whole moon system and the field of view
+     * narrowed instead, which only magnified the same picture.) The one floor is the followed
+     * body itself: the eye stays above its surface (see {@link #minEyeDistanceMeters}).
+     */
     private double cameraDistanceMeters() {
         double base = focalPx() / (METERS_TO_PIXELS * currentZoom);
-        return Math.max(base, followSystemRadiusMeters());
+        return Math.max(base, minEyeDistanceMeters());
     }
+
     /**
-     * Radius (m) of the system currently being followed — the outermost moon apoapsis of a
-     * followed planet, or the parent-planet distance of a followed moon — with a margin, so the
-     * camera stays outside it. Zero when nothing is followed (then the camera behaves exactly as
-     * the plain {@code focalPx / (m2px * zoom)} dolly, unchanged from before).
+     * The closest the wheel brings the eye to a followed body: this many of its radii above the
+     * surface (Earth: 2,550 km). The ground below then fills the view, and an 8K map's texel
+     * covers two or three screen pixels at the nadir — the detail the maps hold. (The horizon
+     * comes into the corners of the view from about one radius up.)
      */
-    private double followSystemRadiusMeters() {
+    static final double MIN_ALT_RADII = 0.4;
+    /** Hard floor for the eye (scripted cameras included): never inside a followed body or its air. */
+    static final double MIN_EYE_RADII = 1.15;
+
+    /** Radius (m) of the body the camera is following, or 0. */
+    double followedRadiusMeters() {
         int i = cameraFocusIndex;
         if (i < 0) return 0.0;
-        if (followingMoon && cameraFocusMoon >= 0 && cameraFocusMoon < MOON_A_M[i].length) {
-            int m = cameraFocusMoon;
-            double e = moonEcc(i, m);
-            return MOON_A_M[i][m] * (1.0 + e) * 1.3;
-        }
-        if (followingPlanet) {
-            double maxApo = 0.0;
-            for (int m = 0; m < MOON_A_M[i].length; m++) {
-                double e = moonEcc(i, m);
-                maxApo = Math.max(maxApo, MOON_A_M[i][m] * (1.0 + e));
-            }
-            return maxApo * 1.3;
-        }
+        if (followingMoon && cameraFocusMoon >= 0 && cameraFocusMoon < MOON_RADIUS_M[i].length) return MOON_RADIUS_M[i][cameraFocusMoon];
+        if (followingPlanet) return RADIUS_M[i];
         return 0.0;
+    }
+    private double minEyeDistanceMeters() { return followedRadiusMeters() * MIN_EYE_RADII; }
+
+    /**
+     * On-screen radius (px) of a sphere of radius {@code r} (m) centred at a world point: the
+     * exact size of its outline under the perspective camera, {@code f·tan α} with
+     * {@code sin α = r / distance}. This is larger than {@code r·f/distance} by the factor
+     * {@code 1/√(1 − (r/d)²)} — negligible far away, but up close a globe swells to fill the view
+     * as its horizon closes in. Zero when the eye is (nearly) inside the sphere.
+     */
+    private double discRadiusPx(double r, double worldX, double worldY, double worldZ) {
+        double camDist = cameraDistanceMeters();
+        double zv = viewDepth(worldX, worldY, worldZ);
+        double d = camDist - zv;                                     // along the view axis
+        // Off the axis the centre is farther than d: c = d / D is the cosine of its angle off
+        // the axis, and the outline radius Lens.of expects is f·tan α / c, sin α = r / D. On the
+        // axis this is f·r / √(d² − r²).
+        double dx = worldX - camX, dy = worldY - camY, dz = worldZ - camZ;
+        double lat2 = Math.max(0, dx * dx + dy * dy + dz * dz - zv * zv);
+        double D2 = d * d + lat2;
+        double q = d * d - (d * d / D2) * r * r;
+        if (d <= 0 || D2 <= r * r * (1 + 1e-6) || q <= 1e-6 * d * d) return 0;
+        return METERS_TO_PIXELS * currentZoom * camDist * r / Math.sqrt(q);
     }
     /** Pixels per metre for a point at view-depth {@code zv} (m toward the viewer from the target). */
     private double perspScale(double zv) {
@@ -4296,21 +5793,6 @@ public class SolarSystemSimulation extends JPanel
     }
 
     /**
-     * Screen-space direction (dx, dy; y down) of a WORLD direction, rotated by the
-     * view yaw+pitch but WITHOUT the perspective divide. Used for lighting: the Sun
-     * can sit behind the camera when zoomed in on a body, which would garble a
-     * direction taken from projected positions, but a pure rotation of the true
-     * world Sun→body vector is always valid. Magnitude is irrelevant (the shader
-     * normalises), so only the orientation matters.
-     */
-    private double[] worldDirToScreen(double wx, double wy, double wz) {
-        double xv = -(wx * viewCosY - wy * viewSinY);
-        double yr = wx * viewSinY + wy * viewCosY;
-        double screenDown = yr * viewCosP - wz * viewSinP;
-        return new double[]{xv, screenDown};
-    }
-
-    /**
      * Project a world point to screen x (px). Needs Z because the perspective divide uses depth.
      *
      * <p>Screen right is {@code −(dx·cos yaw − dy·sin yaw)}: with screen up along −world-y at zero
@@ -4324,6 +5806,7 @@ public class SolarSystemSimulation extends JPanel
         double xv = -(dx * viewCosY - dy * viewSinY);
         double yr = dx * viewSinY + dy * viewCosY;
         double zv = yr * viewSinP + dz * viewCosP;
+        if (viewSinR != 0) xv = xv * viewCosR + (yr * viewCosP - dz * viewSinP) * viewSinR;
         return getWidth() / 2.0 + xv * perspScale(zv);
     }
     /** Project a world point to screen y (px): yaw rotates in-plane, pitch tilts, then perspective. */
@@ -4332,6 +5815,7 @@ public class SolarSystemSimulation extends JPanel
         double yr = dx * viewSinY + dy * viewCosY;
         double zv = yr * viewSinP + dz * viewCosP;
         double screenDown = yr * viewCosP - dz * viewSinP;
+        if (viewSinR != 0) screenDown = (dx * viewCosY - dy * viewSinY) * viewSinR + screenDown * viewCosR;
         return getHeight() / 2.0 + screenDown * perspScale(zv);
     }
     /**
@@ -4359,13 +5843,27 @@ public class SolarSystemSimulation extends JPanel
     private final java.util.Map<String, int[]> texPixels = new HashMap<>();
     private final java.util.Map<String, int[]> texSize = new HashMap<>();   // {w, h}
     private final java.util.Set<String> texMissing = new HashSet<>();
-    private final java.util.Map<String, SphereGeom> geomCache = new HashMap<>();
-    // Raster resolution scales with on-screen size (n = min(2R+1, cap)); the cap
-    // bounds per-frame cost. Geometry + the raster buffer are cached/reused, so a
-    // high cap renders a zoomed planet ~1:1 with screen pixels (crisp at 1080p+)
-    // without per-frame reallocation.
-    private static final int SPHERE_RASTER_CAP = 820;
-    private static final int RING_RASTER_CAP = 1100;
+    /** Mip pyramids of the loaded maps, built on first draw (see {@link SphereRaster.Tex}). */
+    private final java.util.Map<String, SphereRaster.Tex> texMips = new HashMap<>();
+    /** Maps whose file is wider than the working copy kept in {@link #texPixels}: cache key → file name. */
+    private final java.util.Map<String, String> texHiFile = new HashMap<>();
+    /** Full-resolution maps for close-ups, a few at a time (least recently used go first). */
+    private final LinkedHashMap<String, TexLevel> texHi = new LinkedHashMap<>(8, 0.75f, true);
+    private final java.util.Set<String> texHiPending = new HashSet<>();
+    private static final int TEX_HI_KEEP = 4;
+    /** Loads full-resolution maps off the event thread, so zooming in never stalls a frame. */
+    private static final ExecutorService TEX_LOADER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "texture-loader");
+        t.setDaemon(true);
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        return t;
+    });
+    /** Head-less renders and benchmarks load full-resolution maps at once, so their frames don't depend on timing. */
+    private static final boolean SYNC_TEXTURE_LOADS = System.getProperty("sss.shot") != null
+            || System.getProperty("sss.bench") != null || System.getProperty("sss.lessonshot") != null
+            || System.getProperty("sss.missionshot") != null || System.getProperty("sss.cine") != null;
+    // Spheres and Saturn's rings are shaded straight onto the screen's pixels (see SphereRaster),
+    // over just the part on screen, so they need no raster cap of their own.
     private static final double INV_2PI = 1.0 / (2 * Math.PI);
     /**
      * Camera elevation above each body's orbital plane (deg). 90 = straight
@@ -4384,31 +5882,17 @@ public class SolarSystemSimulation extends JPanel
     private int[] ringLut;              // radial ARGB profile of the ring, or null
     private boolean ringLutTried = false;
 
-    /** Per-pixel sphere geometry for a raster size + obliquity (rebuilt on size change). */
-    private static final class SphereGeom {
-        final int n;              // raster is n x n
-        final int[] texY;         // texture row per pixel, or -1 when outside the disc
-        final double[] lon0;      // base longitude (rad) before spin is added
-        final float[] nx, ny, nz; // view-space unit normal, for 3-D Sun lighting
-        final BufferedImage buf;  // reused output raster (no per-frame allocation)
-        double[] pole;            // world spin pole the geometry was built for
-        SphereGeom(int n) {
-            this.n = n;
-            texY = new int[n * n];
-            lon0 = new double[n * n];
-            nx = new float[n * n];
-            ny = new float[n * n];
-            nz = new float[n * n];
-            buf = new BufferedImage(n, n, BufferedImage.TYPE_INT_ARGB);
-        }
-    }
-
     private boolean loadTexture(String key) {
         return loadTextureFile(key, key + "_diffuse.jpg");
     }
 
     /** Flat surface colour for moons that have no texture map (a neutral rock grey). */
     private static final int MOON_FLAT_RGB = 0xFFB5B0A8;
+    /**
+     * Titan's disc, the top of its haze: reflectance 1.5 × its geometric albedo (a Lambert disc's
+     * ratio) of 0.26, 0.20 and 0.10 at 650, 550 and 440 nm (Karkoschka 1994), as sRGB codes.
+     */
+    private static final int TITAN_FLAT_RGB = 0xFFA8956C;
 
     /**
      * Register (once) a tiny solid-colour texture so a body without a surface map can still be
@@ -4434,16 +5918,17 @@ public class SolarSystemSimulation extends JPanel
     private boolean loadTextureFile(String cacheKey, String fileName) {
         if (texPixels.containsKey(cacheKey)) return true;
         if (texMissing.contains(cacheKey)) return false;
-        File f = new File("assets/textures/" + fileName);
+        File f = Assets.file("textures/" + fileName);
         if (!f.isFile()) { texMissing.add(cacheKey); return false; }
         try {
             BufferedImage img = ImageIO.read(f);
             if (img == null) { texMissing.add(cacheKey); return false; }
-            // Cap texture width: the sphere raster is <= SPHERE_RASTER_CAP px across a whole
-            // hemisphere, so a map wider than ~2K adds nothing but cache-thrashing memory
-            // traffic (the biggest per-pixel cost when a planet fills the screen).
+            // Working copy at most 2K wide: with its mip levels it covers every view until a
+            // planet is so close that 2K would be magnified; then the full-resolution file is
+            // loaded on demand (hiResTexture), so the common views never pay its memory traffic.
             final int MAX_TEX_W = 2048;
             if (img.getWidth() > MAX_TEX_W) {
+                texHiFile.put(cacheKey, fileName);       // the full map is loaded when a close-up needs it
                 int nw = MAX_TEX_W, nh = Math.max(1, img.getHeight() * MAX_TEX_W / img.getWidth());
                 BufferedImage small = new BufferedImage(nw, nh, BufferedImage.TYPE_INT_RGB);
                 Graphics2D sg = small.createGraphics();
@@ -4453,7 +5938,8 @@ public class SolarSystemSimulation extends JPanel
                 img = small;
             }
             int w = img.getWidth(), h = img.getHeight();
-            texPixels.put(cacheKey, img.getRGB(0, 0, w, h, null, 0, w));
+            int[] px = Pixels.argb(img);
+            texPixels.put(cacheKey, px);
             texSize.put(cacheKey, new int[]{w, h});
             return true;
         } catch (Exception e) {
@@ -4468,7 +5954,7 @@ public class SolarSystemSimulation extends JPanel
     private int[] loadRingLut() {
         if (ringLut != null || ringLutTried) return ringLut;
         ringLutTried = true;
-        File f = new File("assets/textures/saturn_ring.png");
+        File f = Assets.file("textures/saturn_ring.png");
         if (!f.isFile()) return null;
         try {
             BufferedImage im = ImageIO.read(f);
@@ -4509,7 +5995,7 @@ public class SolarSystemSimulation extends JPanel
 
     /**
      * Longitude (rad) in a body's tilt frame that currently faces the Sun; {@code (sx,sy,sz)}
-     * is the body→Sun direction in world coords. This is the basis {@code buildSphereGeom}
+     * is the body→Sun direction in world coords. This is the basis {@code drawTexturedSphere}
      * uses (A = worldX leaned by obliquity, B = worldY); the view rotation cancels here.
      */
     static double frameSubSolarLon(double obliquityDeg, double sx, double sy, double sz) {
@@ -4659,7 +6145,9 @@ public class SolarSystemSimulation extends JPanel
     private double[] worldToView(double wx, double wy, double wz) {
         double inPlane = wx * viewSinY + wy * viewCosY;       // component that pitch tilts
         double xv = -(wx * viewCosY - wy * viewSinY);         // proper rotation (see projX)
-        double yv = -(inPlane * viewCosP - wz * viewSinP);    // view up = -(screen down)
+        double sd = inPlane * viewCosP - wz * viewSinP;       // screen down
+        if (viewSinR != 0) { double r = xv * viewCosR + sd * viewSinR; sd = -xv * viewSinR + sd * viewCosR; xv = r; }
+        double yv = -sd;                                      // view up = -(screen down)
         double zv = inPlane * viewSinP + wz * viewCosP;       // toward the viewer
         return new double[]{xv, yv, zv};
     }
@@ -4675,13 +6163,6 @@ public class SolarSystemSimulation extends JPanel
         double n = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (n < 1e-9) return new double[]{0, 0, 1};
         return new double[]{v[0] / n, v[1] / n, v[2] / n};
-    }
-
-    private static int shadeRGB(int rgb, double shade) {
-        int r = (int) (((rgb >> 16) & 0xFF) * shade);
-        int g = (int) (((rgb >> 8) & 0xFF) * shade);
-        int b = (int) ((rgb & 0xFF) * shade);
-        return (r << 16) | (g << 8) | b;
     }
 
     /**
@@ -4706,44 +6187,74 @@ public class SolarSystemSimulation extends JPanel
                                        double pr, double[] pole, double spin,
                                        boolean emissive, double lx0, double ly0, double lz0,
                                        double[] occ, int occN, double sunAlpha) {
+        return drawTexturedSphere(g2, key, px, py, pr, pole, spin, emissive, lx0, ly0, lz0, occ, occN, sunAlpha, null, false, null);
+    }
+
+    /**
+     * As above, with the body's atmosphere ({@code atmo}, or null: see {@link Atmosphere}) shaded
+     * with it in the same pass, its surface's photometry ({@code regolith}: lunar-Lambert for airless dusty
+     * surfaces, else Lambert) and the light reflected onto it by its planet ({@code shine}, see
+     * {@link #planetshine}, or null).
+     */
+    private boolean drawTexturedSphere(Graphics2D g2, String key, double px, double py,
+                                       double pr, double[] pole, double spin,
+                                       boolean emissive, double lx0, double ly0, double lz0,
+                                       double[] occ, int occN, double sunAlpha, Atmosphere atmo,
+                                       boolean regolith, double[] shine) {
+        UmbraLight.Table umbra = nextUmbra;        // meant for this sphere only
+        double umbraScale = nextUmbraScale;
+        nextUmbra = null;
+        double irr = emissive ? 1 : nextIrr * nextGain;   // so are the sunlight it gets and its map's calibration
+        nextIrr = 1; nextGain = 1;
         if (!loadTexture(key)) return false;
         int R = (int) Math.ceil(pr);
         if (R < 2) return false;
+        if (!emissive) noteSunOccluder(px, py, pr, atmo);
 
-        int n = Math.min(2 * R + 1, SPHERE_RASTER_CAP);
-        int[] tex = texPixels.get(key);
-        int tw = texSize.get(key)[0], th = texSize.get(key)[1];
-
-        SphereGeom geom = geomCache.get(key);
-        if (geom == null || geom.n != n || !samePole(geom.pole, pole)) {
-            geom = buildSphereGeom(n, pole, th);
-            geomCache.put(key, geom);
-        }
+        // The body is shaded straight onto the screen's pixel grid, over only the part of its
+        // disc (and glow) that is on screen — in device pixels, so HiDPI displays get their full
+        // detail. A body wholly off screen is culled here, before anything is shaded.
+        if (emissive) atmo = null;
+        // Seen along its own line of sight, in perspective from its true distance (see Lens).
+        Lens lens = lensFor(px, py, pr);
+        double airR = atmo != null ? lens.screenOfB(1 + atmo.top) : 1;   // the air's outline, disc radii
+        double half = atmo != null ? pr * airR + 1.5 : pr;
+        SphereRaster.Window win = lens.exact ? exactWindow(g2, lens, px, py, atmo != null ? 1 + atmo.top : 1)
+                : SphereRaster.window(g2, px, py, half, half, getWidth(), getHeight());
+        if (win == null) return true;
+        double radX = pr * win.sx, radY = pr * win.sy;            // disc radius, device pixels
+        double rad = 0.5 * (radX + radY) / win.step;               // ... raster pixels (edge ramp)
+        double radTex = rad * lens.nadirGain();                    // ... as the map is magnified (texture level)
 
         double ln = Math.sqrt(lx0 * lx0 + ly0 * ly0 + lz0 * lz0);
         if (ln < 1e-9) ln = 1;
         double[] L = { lx0 / ln, ly0 / ln, lz0 / ln };   // view-frame Sun direction (exact)
-        float lx = (float) L[0], ly = (float) L[1], lz = (float) L[2];
-        final float ambient = 0.10f;
+        lens.turn(L, 0);                                 // ... along the body's line of sight
+        if (lens.m != null) {
+            if (shine != null) { shine = shine.clone(); lens.turn(shine, 0); }
+            if (occ != null) { occ = occ.clone(); for (int k = 0; k < occN; k++) lens.turn(occ, 4 * k); }
+        }
+        // Photometry: the lunar-Lambert weight at this phase angle (the viewer looks down −z, so
+        // cos g = L·z), 0 for a Lambert surface. The Sun's own disc is limb-darkened. There is no
+        // ambient term: a night side is lit only by its planet (shine) or its own city lights.
+        double lunarL = regolith ? LinearLight.lunarL(Math.acos(Math.max(-1, Math.min(1, L[2])))) : 0;
+        double shineL = regolith && shine != null ? LinearLight.lunarL(Math.acos(Math.max(-1, Math.min(1, shine[2])))) : 0;
+        // Regolith's overall fall with phase (LinearLight.regolithPhase), for sunlight and for
+        // the planet's light at its own phase.
+        double phaseA = regolith ? LinearLight.regolithPhase(Math.acos(Math.max(-1, Math.min(1, L[2])))) : 1;
+        double shineA = regolith && shine != null ? LinearLight.regolithPhase(Math.acos(Math.max(-1, Math.min(1, shine[2])))) : 1;
+        boolean sunLimb = emissive && shadingEnabled && key.equals("sun");
 
         // Eclipse shadows use a true 3-D ray-vs-sphere test (see eclipseFactor); occ holds
         // each occluder as {x, y, z, radius} in receiver-radius units in the view frame.
         boolean doShadows = !emissive && occ != null && occN > 0;
-        double lxd = L[0], lyd = L[1], lzd = L[2];
 
         // Earth-style extra layers (night city lights, drifting clouds, ocean sun-glint):
         // active only for a shaded body that actually has the maps on disk.
         boolean earthLike = !emissive && key.equals("earth");
-        int[] nightTex = null, cloudTex = null;
-        int nTw = 0, nTh = 0, cTw = 0, cTh = 0;
-        if (earthLike && showNightLights && loadTextureFile("earth_night", "earth_night.jpg")) {
-            nightTex = texPixels.get("earth_night");
-            nTw = texSize.get("earth_night")[0]; nTh = texSize.get("earth_night")[1];
-        }
-        if (earthLike && showClouds && loadTextureFile("earth_clouds", "earth_clouds.jpg")) {
-            cloudTex = texPixels.get("earth_clouds");
-            cTw = texSize.get("earth_clouds")[0]; cTh = texSize.get("earth_clouds")[1];
-        }
+        TexLevel night = null, clouds = null;
+        if (earthLike && showNightLights && loadTextureFile("earth_night", "earth_night.jpg")) night = texLevel("earth_night", radTex);
+        if (earthLike && showClouds && loadTextureFile("earth_clouds", "earth_clouds.jpg")) clouds = texLevel("earth_clouds", radTex);
         boolean oceanGlint = earthLike;
         // Clouds drift slowly eastward relative to the surface (a full lap ~25 days).
         double cloudSpin = spin - (2 * Math.PI * simTimeSec / (25.0 * 24.0 * 3600.0));
@@ -4752,138 +6263,784 @@ public class SolarSystemSimulation extends JPanel
         double hln = Math.sqrt(hlx * hlx + hly * hly + hlz * hlz);
         if (hln > 1e-9) { hlx /= hln; hly /= hln; hlz /= hln; }
 
-        BufferedImage img = geom.buf;                   // reused raster
-        int[] out = ((DataBufferInt) img.getRaster().getDataBuffer()).getData();
-        int[] texY = geom.texY;
-        double[] lon0 = geom.lon0;
-        float[] gnx = geom.nx, gny = geom.ny, gnz = geom.nz;
+        double[] fr = bodyFrame(pole);
+        if (lens.m != null) { fr = fr.clone(); lens.turn(fr, 0); lens.turn(fr, 3); lens.turn(fr, 6); }
+        // The Sun's direction on screen in the disc's axes (x right, y up), for the atmosphere's
+        // per-pixel angle from it.
+        double lsn = Math.hypot(L[0], L[1]);
+        double lsx = lsn > 1e-12 ? L[0] / lsn : 1, lsy = lsn > 1e-12 ? L[1] / lsn : 0;
 
-        // --- Tier-2 GPU path: shade the whole n×n disc in GLSL and read it back into the
-        // same raster `out` the CPU loop fills, then fall through to the identical blit.
-        // Uses the same body frame, light dir, spin, Earth layers and eclipse occluders,
-        // so the result matches the CPU path (bodies without a *_normal/_specular map look
-        // identical). Falls back to CPU if the GPU is off or unavailable. ---
-        boolean gpuFilled = false;
-        if (gpuSpheres) {
-            GLSphereRenderer r = gpuRenderer();
-            if (r != null && r.isAvailable()) {
-                double[] fr = bodyFrame(pole);
-                gpuFilled = r.shade(out, n, key, tex, tw, th,
-                        new double[]{fr[0], fr[1], fr[2]},
-                        new double[]{fr[3], fr[4], fr[5]},
-                        new double[]{fr[6], fr[7], fr[8]}, L,
-                        spin, cloudSpin, ambient, emissive, earthLike,
-                        nightTex, nTw, nTh, cloudTex, cTw, cTh, oceanGlint,
-                        occ, doShadows ? occN : 0, sunAlpha);
+        // --- GPU: queue the same sphere (body frame, light, spin, Earth layers, eclipse
+        // occluders) for this frame's GPU pass, at full device resolution, and clear its disc
+        // out of the overlay so what was painted before it ends up behind it. Bodies without a
+        // *_normal/_specular map shade exactly as the CPU loop below does. ---
+        if (gpuFrame != null) {
+            double radDev = 0.5 * (radX + radY);                    // device pixels: the GPU shades every one
+            double radDevTex = radDev * lens.nadirGain();
+            GLSphereRenderer.Sphere s = new GLSphereRenderer.Sphere();
+            s.x0 = win.x0; s.y0 = win.y0; s.w = win.w; s.h = win.h;
+            s.cx = win.cx; s.cy = win.cy; s.radX = radX; s.radY = radY;
+            s.tanA = lens.tanA; s.k = lens.k; s.lens = lens.exact ? lens : null;
+            TexLevel top = texFinest(key, radDevTex);
+            s.key = key; s.rgb = top.px(); s.texW = top.w(); s.texH = top.h(); s.lod = lod(top, radDevTex);
+            s.pole = new double[]{fr[0], fr[1], fr[2]};
+            s.a = new double[]{fr[3], fr[4], fr[5]};
+            s.b = new double[]{fr[6], fr[7], fr[8]};
+            s.light = L;
+            s.irr = irr;
+            s.spin = spin; s.cloudSpin = cloudSpin; s.lunarL = lunarL; s.phaseA = phaseA; s.shineA = shineA;
+            s.emissive = emissive; s.earth = earthLike; s.oceanGlint = oceanGlint; s.sunLimb = sunLimb;
+            if (shine != null && !emissive) {
+                s.shineDir = new double[]{shine[0], shine[1], shine[2]};
+                s.shineRGB = new double[]{shine[3], shine[4], shine[5]};
+                s.shineL = shineL;
             }
+            if (night != null) {
+                TexLevel t = texFinest("earth_night", radDevTex);
+                s.nightRGB = t.px(); s.nightW = t.w(); s.nightH = t.h(); s.nightLod = lod(t, radDevTex);
+            }
+            if (clouds != null) {
+                TexLevel t = texFinest("earth_clouds", radDevTex);
+                s.cloudRGB = t.px(); s.cloudW = t.w(); s.cloudH = t.h(); s.cloudLod = lod(t, radDevTex);
+            }
+            s.occ = doShadows ? occ : null; s.occN = doShadows ? occN : 0; s.sunAlpha = sunAlpha;
+            if (atmo != null && !emissive) s.sun = sunBehind(atmo, lens, px, py, pr, 1 / radDev);
+            if (doShadows && occN > 0 && umbra != null) { s.umbra = umbra; s.umbraScale = umbraScale; }
+            if (atmo != null) {
+                Atmosphere.Fan fan = airFan(atmo, lens, L, px, py, pr, sunAlpha, lens.cos2A / radDev);
+                s.atmo = fan != null ? fan.first() : atmo.slice(L[2], sunAlpha, lens.cos2A / radDev);   // a pixel's width in b at the limb
+                s.fan = fan;
+                s.atmoKey = atmo.name; s.lsx = lsx; s.lsy = lsy;
+            }
+            gpuFrame.gl().sphere(s);
+            if (lens.exact) clearFromOverlay(win, lens, radX, radY, airR);
+            else clearFromOverlay(win.cx, win.cy, radX * airR, radY * airR);
+            return true;
         }
-        if (!gpuFilled) {
 
-        // Only shade the raster rows/cols that land on screen — when a body is zoomed
-        // larger than the viewport, most of the disc is off-screen and clipped anyway,
-        // so computing those pixels is pure waste. Off-screen raster pixels keep stale
-        // values but are never blitted (g2 clips them). A 2px margin covers bilinear edges.
-        double scale = (2.0 * pr) / n, dxf = px - pr, dyf = py - pr;
-        int vw = getWidth(), vh = getHeight();
-        int ix0 = 0, ix1 = n, iy0 = 0, iy1 = n;
-        if (vw > 0 && vh > 0 && scale > 0) {
-            ix0 = Math.max(0, (int) ((-dxf) / scale) - 2);
-            ix1 = Math.min(n, (int) ((vw - dxf) / scale) + 3);
-            iy0 = Math.max(0, (int) ((-dyf) / scale) - 2);
-            iy1 = Math.min(n, (int) ((vh - dyf) / scale) + 3);
-            if (ix0 >= ix1 || iy0 >= iy1) return true;   // fully off-screen: nothing to draw
+        int[] out = SphereRaster.raster(win.rw, win.rh);
+        int stride = SphereRaster.stride();
+        {
+            TexLevel t = texLevel(key, radTex);
+            SphereShader sh = new SphereShader();
+            sh.out = out; sh.stride = stride; sh.win = win;
+            sh.invRx = 1.0 / radX; sh.invRy = 1.0 / radY; sh.rad = rad;
+            if (lens.persp()) sh.lens = lens;
+            sh.pX = fr[0]; sh.pY = fr[1]; sh.pZ = fr[2]; sh.aX = fr[3]; sh.aY = fr[4]; sh.aZ = fr[5];
+            sh.bX = fr[6]; sh.bY = fr[7]; sh.bZ = fr[8];
+            sh.tex = t.px(); sh.tw = t.w(); sh.th = t.h(); sh.spin = spin; sh.emissive = emissive;
+            sh.lx = L[0]; sh.ly = L[1]; sh.lz = L[2]; sh.lunarL = lunarL; sh.sunLimb = sunLimb;
+            sh.phaseA = phaseA; sh.shineA = shineA;
+            if (shine != null && !emissive) { sh.shine = shine; sh.shineL = shineL; }
+            sh.doShadows = doShadows; sh.occ = occ; sh.occN = occN; sh.sunAlpha = sunAlpha;
+            if (doShadows && occN > 0 && umbra != null) { sh.umbra = umbra; sh.umbraScale = umbraScale; }
+            sh.earthLike = earthLike; sh.oceanGlint = oceanGlint; sh.hlx = hlx; sh.hly = hly; sh.hlz = hlz;
+            if (clouds != null) { sh.cloudTex = clouds.px(); sh.cTw = clouds.w(); sh.cTh = clouds.h(); }
+            if (oceanGlint && loadTextureFile("earth_water", "earth_water.png")) {
+                SphereRaster.Tex wt = texMip("earth_water");
+                sh.waterTex = wt.lv[0]; sh.wTw = wt.w[0]; sh.wTh = wt.h[0];
+            }
+            sh.cloudSpin = cloudSpin;
+            if (night != null) { sh.nightTex = night.px(); sh.nTw = night.w(); sh.nTh = night.h(); }
+            if (atmo != null) {
+                sh.fan = airFan(atmo, lens, L, px, py, pr, sunAlpha, lens.cos2A / rad);
+                sh.atmo = sh.fan != null ? sh.fan.first() : atmo.slice(L[2], sunAlpha, lens.cos2A / rad);
+                sh.lsx = lsx; sh.lsy = lsy; sh.airR = lens.screenOfB(1 + sh.atmo.topF);
+            }
+            sh.exposure = viewExposure();
+            sh.irr = irr;
+            if (atmo != null && !emissive) {
+                sh.pixQ = win.step / radX;
+                sh.sun = sunBehind(atmo, lens, px, py, pr, sh.pixQ);
+            }
+            sh.meter = metering ? this : null;
+            parallelRows(0, win.rh, win.rw, sh::rows);
         }
 
-        for (int iy = iy0; iy < iy1; iy++) {
-          final int rowBase = iy * n;
-          for (int ix = ix0; ix < ix1; ix++) {
-            int p = rowBase + ix;
-            int ty = texY[p];
-            if (ty < 0) { out[p] = 0; continue; }       // outside disc -> transparent
-            // Frame longitude increases eastward (right-handed about the pole); the prime meridian
-            // sits at frame longitude `spin`, and Greenwich is the map's centre column.
-            double u = 0.5 + (lon0[p] - spin) * INV_2PI;
-            u -= Math.floor(u);
-            int tx = (int) (u * tw);
-            if (tx >= tw) tx = tw - 1;
-            int rgb = tex[ty * tw + tx];
-            if (emissive) { out[p] = 0xFF000000 | rgb; continue; }
-
-            float d = gnx[p] * lx + gny[p] * ly + gnz[p] * lz;
-            if (d < 0) d = 0;
-            double shade = ambient + (1 - ambient) * d;
-            double ecl = 1.0;                              // fraction of the Sun still visible (1 = full sun)
-            if (doShadows) {
-                // True ray-traced cast shadow (1 = full sun, 0 = deep umbra), applied to the WHOLE
-                // surface — direct sun and ambient alike — so the shadow reads as one complete disc
-                // that carries on across the day/night terminator instead of being clipped at it.
-                // City lights are added afterwards, so they still shine through the shadowed ground.
-                ecl = eclipseFactor(gnx[p], gny[p], gnz[p], lxd, lyd, lzd, occ, occN, sunAlpha);
-                ecl = perceptualEclipse(ecl);
-                shade *= ecl;
-            }
-
-            if (!earthLike) {
-                out[p] = 0xFF000000 | shadeRGB(rgb, shade);
-                continue;
-            }
-
-            // --- Earth: clouds over surface, then shade, then glint + night lights ---
-            int sr = (rgb >> 16) & 0xFF, sg = (rgb >> 8) & 0xFF, sb = rgb & 0xFF;
-            double cloud = 0;
-            if (cloudTex != null) {
-                int cty = (int) ((long) ty * cTh / th); if (cty >= cTh) cty = cTh - 1;
-                double cu = 0.5 + (lon0[p] - cloudSpin) * INV_2PI; cu -= Math.floor(cu);   // same mapping as the surface
-                int ctx = (int) (cu * cTw); if (ctx >= cTw) ctx = cTw - 1;
-                int cp = cloudTex[cty * cTw + ctx];
-                cloud = (((cp >> 16) & 0xFF) + ((cp >> 8) & 0xFF) + (cp & 0xFF)) / 765.0;
-                cloud = clamp01((cloud - 0.12) / 0.88);   // drop the faint haze floor
-                sr += (int) ((255 - sr) * cloud);
-                sg += (int) ((255 - sg) * cloud);
-                sb += (int) ((255 - sb) * cloud);
-            }
-            int lr = (int) (sr * shade), lg = (int) (sg * shade), lb = (int) (sb * shade);
-
-            // Ocean sun-glint: sharp Blinn highlight on blue (water) pixels, day side only.
-            // Only the highlight core matters (ndoth near 1); a fast x^64 (six squarings)
-            // replaces Math.pow so the hot loop stays cheap.
-            if (oceanGlint && d > 0 && cloud < 0.45 && sb > sr + 8 && sb > sg + 4) {
-                double ndoth = gnx[p] * hlx + gny[p] * hly + gnz[p] * hlz;
-                if (ndoth > 0.5) {
-                    double x = ndoth * ndoth; x *= x; x *= x; x *= x; x *= x; x *= x;  // ndoth^64
-                    double spec = x * 0.9 * (1 - cloud);
-                    int add = (int) (spec * 255);
-                    lr += add; lg += add; lb += (int) (add * 0.85);
-                }
-            }
-            // Night-side city lights (emissive), dimmed under cloud cover. Driven only by the
-            // day/night terminator — an eclipse umbra darkens the ground but does not switch city
-            // lights on, so a day-side umbra reads as a plain dark shadow disc.
-            if (nightTex != null) {
-                double nightW = 1.0 - smoothstep(0.02, 0.22, d);
-                if (nightW > 0.001) {
-                    nightW *= (1 - cloud * 0.7);
-                    int nty = (int) ((long) ty * nTh / th); if (nty >= nTh) nty = nTh - 1;
-                    int ntx = (int) (u * nTw); if (ntx >= nTw) ntx = nTw - 1;   // same longitude as surface
-                    int np = nightTex[nty * nTw + ntx];
-                    double nb = 1.7 * nightW;
-                    lr += (int) (((np >> 16) & 0xFF) * nb);
-                    lg += (int) (((np >> 8) & 0xFF) * nb);
-                    lb += (int) ((np & 0xFF) * nb);
-                }
-            }
-            if (lr > 255) lr = 255; if (lg > 255) lg = 255; if (lb > 255) lb = 255;
-            out[p] = 0xFF000000 | (lr << 16) | (lg << 8) | lb;
-          }
-        }
-        } // end CPU shading fallback (!gpuFilled)
-
-        Object oldInterp = g2.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
-        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-        g2.drawImage(img, (int) Math.round(px - pr), (int) Math.round(py - pr),
-                (int) Math.round(2 * pr), (int) Math.round(2 * pr), null);
-        if (oldInterp != null) g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, oldInterp);
+        SphereRaster.blit(g2, win);
         return true;
+    }
+
+    /**
+     * How the camera sees one sphere: from where, and through what perspective.
+     *
+     * <p><b>Line of sight.</b> The shaders work in a frame with x right, y up and z toward the
+     * viewer. A body off the centre of the view is seen along its own line of sight, which is
+     * tilted from the view axis by its angle off-axis, so the vectors that describe it (its pole
+     * and prime-meridian axes, the Sun's direction, planetshine, occluders) are turned by the
+     * rotation {@link #m} that takes the body-to-eye direction onto +z. Without it a planet at the
+     * edge of a wide view would show the phase and face it has from the centre of the screen.
+     *
+     * <p><b>Perspective.</b> From a distance of {@code k} radii the eye sees less than a
+     * hemisphere: the outline is the horizon circle at {@code cos⁻¹(1/k)} from the sub-eye point,
+     * at angular radius {@code α = sin⁻¹(1/k)}. A pixel at {@code ρ} outline-radii from the disc
+     * centre looks along a ray {@code tan θ = ρ·tan α} off the line of sight; its impact parameter
+     * {@code b = k sin θ} (radii) is what the atmosphere's tables are indexed by — exact, since a
+     * straight ray's path through spherical shells depends on {@code b} alone — and where it meets
+     * the sphere gives the surface point, with a view direction that now varies across the disc.
+     * As {@code k → ∞} this is the orthographic globe; when the difference is under a twentieth of a
+     * pixel, the orthographic code runs unchanged ({@code tanA = 0}).
+     */
+    static final class Lens {
+        /** tan α (0: orthographic), the eye's distance k in body radii, cos² α. */
+        double tanA, k = Double.POSITIVE_INFINITY, cos2A = 1;
+        /** Row-major rotation into the body's line-of-sight frame, or null when it is the view axis. */
+        double[] m;
+        /**
+         * Exact rays for a body off the view axis (see {@link #local}): the view-frame ray to the
+         * disc centre is (ox, oy, −1), and an outline radius on screen is pf of the focal length.
+         */
+        boolean exact;
+        double ox, oy, pf;
+
+        /**
+         * The lens for a sphere whose outline is drawn at ({@code px}, {@code py}) with radius
+         * {@code pr} px, in a {@code w}×{@code h} view of focal length {@code f} px.
+         */
+        static Lens of(double px, double py, double pr, int w, int h, double f) {
+            Lens L = new Lens();
+            if (!(f > 0) || !(pr > 0)) return L;
+            double sx = (px - w / 2.0) / f, sy = -(py - h / 2.0) / f;   // the ray to the centre: (sx, sy, -1)
+            double n = Math.sqrt(1 + sx * sx + sy * sy);
+            double ex = -sx / n, ey = -sy / n, c = 1 / n;                // body -> eye, unit
+            double s = Math.sqrt(ex * ex + ey * ey);
+            if (s > 1e-9) {                                             // Rodrigues about e × z
+                double ux = ey / s, uy = -ex / s, t = 1 - c;
+                L.m = new double[]{ c + t * ux * ux, t * ux * uy,     s * uy,
+                                    t * ux * uy,     c + t * uy * uy, -s * ux,
+                                    -s * uy,         s * ux,          c };
+            }
+            double tanA = pr * c / f;                                   // the outline's angular radius
+            double k = Math.sqrt(1 + 1 / (tanA * tanA));
+            L.k = k;
+            if (pr / k >= 0.05) {
+                L.tanA = tanA; L.cos2A = 1 - 1 / (k * k);
+                if (L.m != null) { L.exact = true; L.ox = sx; L.oy = sy; L.pf = pr / f; }
+            }
+            return L;
+        }
+
+        /**
+         * Where the ray through the pixel {@code (x, y)} outline-radii from the disc centre lies
+         * on the disc as it would look straight down the line of sight ({@code o}, outline radii).
+         * The screen is flat, so a body off the view axis is drawn stretched away from the centre
+         * of the view — a little at the edge of an ordinary view, into a long ellipse or an open
+         * horizon when it is near the eye and far off the axis (the ground under a camera looking
+         * out at the horizon). Turning each pixel's own ray (x·pf + ox, y·pf + oy, −1) into the
+         * line-of-sight frame gives that exactly; everything after works on the result as on an
+         * on-axis disc. Rays that leave away from the body go far outside it.
+         */
+        void local(double x, double y, double[] o) {
+            double dx = ox + x * pf, dy = oy + y * pf;
+            double lx = m[0] * dx + m[1] * dy - m[2];
+            double ly = m[3] * dx + m[4] * dy - m[5];
+            double lz = m[6] * dx + m[7] * dy - m[8];
+            double q = 1e4;
+            if (lz < 0) {
+                double s = 1 / (-lz * tanA);
+                o[0] = lx * s; o[1] = ly * s;
+                double r = Math.hypot(o[0], o[1]);
+                if (!(r <= q)) { o[0] *= q / r; o[1] *= q / r; }
+            } else {
+                double r = Math.hypot(lx, ly);
+                o[0] = r > 0 ? q * lx / r : q; o[1] = r > 0 ? q * ly / r : 0;
+            }
+        }
+
+        /**
+         * The view-pixel box {x0, y0, x1, y1} round the outline of the shell {@code rho} body radii
+         * (1: the surface) of an {@link #exact} lens in a {@code w}×{@code h} view of focal length
+         * {@code f}, or null when part of it reaches behind the eye (it may then fill any of the view).
+         */
+        double[] box(double rho, int w, int h, double f) {
+            double s = rho / k;
+            if (s >= 1) return null;
+            double c = Math.sqrt(1 - s * s);
+            double x0 = Double.POSITIVE_INFINITY, y0 = x0, x1 = Double.NEGATIVE_INFINITY, y1 = x1;
+            final int N = 96;
+            for (int j = 0; j < N; j++) {
+                double ph = 2 * Math.PI * j / N;
+                double ax = s * Math.cos(ph), ay = s * Math.sin(ph), az = -c;          // line-of-sight frame
+                double vx = m[0] * ax + m[3] * ay + m[6] * az;                            // ... back to the view (mᵀ)
+                double vy = m[1] * ax + m[4] * ay + m[7] * az;
+                double vz = m[2] * ax + m[5] * ay + m[8] * az;
+                if (vz > -1e-6) return null;
+                double X = w / 2.0 + f * vx / -vz, Y = h / 2.0 - f * vy / -vz;
+                x0 = Math.min(x0, X); x1 = Math.max(x1, X); y0 = Math.min(y0, Y); y1 = Math.max(y1, Y);
+            }
+            double pad = 2 + 0.01 * Math.max(x1 - x0, y1 - y0);   // the outline bulges a little between samples
+            return new double[]{x0 - pad, y0 - pad, x1 + pad, y1 + pad};
+        }
+
+        boolean persp() { return tanA > 0; }
+
+        /** {@code v[o..o+2]} turned into the line-of-sight frame, in place. */
+        void turn(double[] v, int o) {
+            if (m == null) return;
+            double x = v[o], y = v[o + 1], z = v[o + 2];
+            v[o]     = m[0] * x + m[1] * y + m[2] * z;
+            v[o + 1] = m[3] * x + m[4] * y + m[5] * z;
+            v[o + 2] = m[6] * x + m[7] * y + m[8] * z;
+        }
+
+        /** Screen distance (outline radii) of the ray with impact parameter {@code b} (radii). */
+        double screenOfB(double b) {
+            if (!persp()) return b;
+            double s = b / k;
+            if (s >= 0.999) return 1e4;                               // the eye is inside that shell
+            return s / Math.sqrt(1 - s * s) / tanA;
+        }
+
+        /**
+         * How much the map is magnified at the sub-eye point relative to an orthographic globe of
+         * the same outline: {@code √((k+1)/(k−1))}, which picks the texture level up close.
+         */
+        double nadirGain() { return persp() ? Math.sqrt((k + 1) / (k - 1)) : 1; }
+
+        /**
+         * The ray through a pixel {@code (x, y)} outline-radii from the disc centre: fills
+         * {@code o} with {surface point (on the sphere; at its horizon for a ray that misses),
+         * view direction toward the eye} and returns the ray's impact parameter b (radii).
+         * The cosine of the view angle at the surface is {@code √(1 − b²)}.
+         */
+        double ray(double x, double y, double[] o) {
+            double tx = x * tanA, ty = y * tanA, s2 = tx * tx + ty * ty;
+            double inv = 1 / Math.sqrt(1 + s2);
+            o[3] = -tx * inv; o[4] = -ty * inv; o[5] = inv;
+            double b = k * Math.sqrt(s2) * inv;
+            if (b < 1) {
+                double t = k * inv - Math.sqrt(1 - b * b);              // distance from the eye to the hit
+                o[0] = t * tx * inv; o[1] = t * ty * inv; o[2] = k - t * inv;
+            } else {
+                double sn = Math.sqrt(s2 * (1 + s2));                   // the ray's closest point, normalised
+                o[0] = tx / sn; o[1] = ty / sn; o[2] = s2 / sn;
+            }
+            return b;
+        }
+    }
+
+    /**
+     * Per-ray air tables ({@link Atmosphere#fan}) for a sphere seen through {@code lens} with the
+     * Sun along {@code L} (its line-of-sight frame), when the rays that reach its air in view meet
+     * the Sun at angles spread over more than {@link Atmosphere#FAN_MIN_SPREAD}; null otherwise
+     * (then one table at the line of sight's own angle is exact enough), and null when the eye is
+     * in the air itself. The spread is found from the rays through a grid over the part of the
+     * view the air can cover.
+     */
+    private Atmosphere.Fan airFan(Atmosphere atmo, Lens lens, double[] L, double px, double py, double pr,
+                                  double sunAlpha, double pixel) {
+        if (!lens.persp()) return null;
+        double rho = 1 + atmo.top;
+        if (!(lens.k > rho * 1.000001)) return null;
+        if (2 * Math.asin(rho / lens.k) < Atmosphere.FAN_MIN_SPREAD) return null;   // the cone of rays is narrower
+        int w = getWidth(), h = getHeight();
+        double x0 = 0, y0 = 0, x1 = w, y1 = h;
+        if (lens.exact) {
+            double[] bx = lens.box(rho, w, h, skyFocalPx());
+            if (bx != null) { x0 = Math.max(0, bx[0]); y0 = Math.max(0, bx[1]); x1 = Math.min(w, bx[2]); y1 = Math.min(h, bx[3]); }
+        } else {
+            double e = pr * lens.screenOfB(rho);
+            x0 = Math.max(0, px - e); y0 = Math.max(0, py - e); x1 = Math.min(w, px + e); y1 = Math.min(h, py + e);
+        }
+        if (!(x1 > x0 && y1 > y0)) return null;
+        final int N = 40;
+        double lo = Double.POSITIVE_INFINITY, hi = Double.NEGATIVE_INFINITY;
+        double[] lq = new double[2], ray = new double[6];
+        for (int j = 0; j <= N; j++)
+            for (int i = 0; i <= N; i++) {
+                double x = ((x0 + (x1 - x0) * i / N) - px) / pr, y = -((y0 + (y1 - y0) * j / N) - py) / pr;
+                if (lens.exact) { lens.local(x, y, lq); x = lq[0]; y = lq[1]; }
+                double b = lens.ray(x, y, ray);
+                if (b > rho) continue;
+                double th = Math.acos(Math.max(-1, Math.min(1, -(L[0] * ray[3] + L[1] * ray[4] + L[2] * ray[5]))));
+                lo = Math.min(lo, th); hi = Math.max(hi, th);
+            }
+        if (!(hi - lo > Atmosphere.FAN_MIN_SPREAD)) return null;
+        // A live view gets them built in the background and repaints when they land.
+        return atmo.fan(lo, hi, sunAlpha, pixel, SYNC_TEXTURE_LOADS ? null : this::repaint);
+    }
+
+    /**
+     * The air along one pixel's ray, read from the fan at the ray's own scattering angle: the
+     * ray (from {@link Lens#ray}: {@code ray[3..5]} the unit direction back to the eye, which sits
+     * at {@code k} radii on +z) meets the Sun ({@code lx, ly, lz}) at Θ = acos(−L·V), and the angle
+     * about the ray from the Sun to the ray's closest point to the centre is the table's φ.
+     */
+    static void airAlongRay(Atmosphere.Fan fan, double k, double lx, double ly, double lz, double[] ray,
+                            double b, double mu, double[] ground, double[] sky, double[] tmp) {
+        double vx = ray[3], vy = ray[4], vz = ray[5];
+        double lv = lx * vx + ly * vy + lz * vz;
+        double theta = Math.acos(Math.max(-1, Math.min(1, -lv)));
+        double cx = -vx * k * vz, cy = -vy * k * vz, cz = k * (1 - vz * vz);      // the closest point
+        double px = lx - lv * vx, py = ly - lv * vy, pz = lz - lv * vz;           // the Sun, across the ray
+        double cosPhi = cx * px + cy * py + cz * pz;
+        double qx = cy * pz - cz * py, qy = cz * px - cx * pz, qz = cx * py - cy * px;
+        double sinPhi = Math.sqrt(qx * qx + qy * qy + qz * qz);
+        fan.air(b, mu, cosPhi, sinPhi, theta, ground, sky, tmp);
+    }
+
+    /** The lens through which a sphere drawn at (px, py) with outline radius pr is seen. */
+    private Lens lensFor(double px, double py, double pr) {
+        return Lens.of(px, py, pr, getWidth(), getHeight(), skyFocalPx());
+    }
+
+    /**
+     * The Sun's disc behind the air of a sphere drawn at (px, py) with outline radius pr (view
+     * pixels), seen through {@code lens}, for shading pixels {@code pixQ} outline radii wide; or
+     * null when the Sun isn't drawn as a disc, the eye is in the air, or the Sun is nowhere near
+     * the air. Its centre and edge are taken from where the Sun is drawn on screen, so the light
+     * the air lets through lines up with the disc it hides.
+     */
+    private SunBehind sunBehind(Atmosphere atmo, Lens lens, double px, double py, double pr, double pixQ) {
+        if (!sunSphere || atmo == null || !(lens.k < Double.POSITIVE_INFINITY) || lens.k < 1.02 * (1 + atmo.top)) return null;
+        double tanA = lens.persp() ? lens.tanA : 1 / Math.sqrt(lens.k * lens.k - 1);
+        double[] c = sunRay(lens, (sunGX - px) / pr, -(sunGY - py) / pr, tanA);
+        double[] e = sunRay(lens, (sunGX + sunGR - px) / pr, -(sunGY - py) / pr, tanA);
+        if (c == null || e == null) return null;
+        double alpha = Math.acos(Math.max(-1, Math.min(1, c[0] * e[0] + c[1] * e[1] + c[2] * e[2])));
+        Atmosphere.Limb limb = atmo.limb();
+        double bend = limb.t[3];                                         // the most any ray is bent
+        double pixAng = pixQ * tanA;
+        // Nowhere near: the Sun's centre further from the planet's centre than the air's outline
+        // by more than its radius and the bending.
+        double off = Math.acos(Math.max(-1, Math.min(1, -c[2])));
+        if (off > Math.asin(Math.min(1, limb.b1 / lens.k)) + alpha + bend + 4 * pixAng) return null;
+        return new SunBehind(c, alpha, tanA, lens.k, limb, pixQ, 1 - 1 / (lens.k * lens.k));
+    }
+
+    /** The unit direction of the ray through the point (x, y) outline radii from a sphere's centre, in its line-of-sight frame. */
+    private static double[] sunRay(Lens lens, double x, double y, double tanA) {
+        if (lens.exact) {
+            double[] o = new double[2];
+            lens.local(x, y, o);
+            if (Math.hypot(o[0], o[1]) >= 1e4 * 0.999) return null;     // behind the eye or far off
+            x = o[0]; y = o[1];
+        }
+        double tx = x * tanA, ty = y * tanA, n = Math.sqrt(1 + tx * tx + ty * ty);
+        return new double[]{tx / n, ty / n, -1 / n};
+    }
+
+    /** One level of a map: its pixels and size. */
+    record TexLevel(int[] px, int w, int h) { }
+
+    /**
+     * The level of map {@code key} to sample for a disc of {@code radPx} raster pixels: the mip
+     * level with about one texel per pixel, or — when even the working map would be magnified —
+     * the map at its full file resolution, once it has been loaded (see {@link #hiResTexture}).
+     */
+    private TexLevel texLevel(String key, double radPx) {
+        SphereRaster.Tex t = texMip(key);
+        if (t.magnified(radPx)) {
+            TexLevel hi = hiResTexture(key);
+            if (hi != null) return hi;
+        }
+        int k = t.levelFor(radPx);
+        return new TexLevel(t.lv[k], t.w[k], t.h[k]);
+    }
+
+    /** The finest map available for {@code key} at this size (the GPU builds its own mip levels from it). */
+    private TexLevel texFinest(String key, double radPx) {
+        SphereRaster.Tex t = texMip(key);
+        if (t.magnified(radPx)) {
+            TexLevel hi = hiResTexture(key);
+            if (hi != null) return hi;
+        }
+        return new TexLevel(t.lv[0], t.w[0], t.h[0]);
+    }
+
+    /** Mip level (fractional) for sampling {@code t} on a disc of {@code radPx} pixels: log₂ of texels per pixel, ≥ 0. */
+    private static float lod(TexLevel t, double radPx) {
+        double texelsPerPx = t.w() / (2 * Math.PI * Math.max(1e-9, radPx));
+        return (float) Math.max(0, Math.log(texelsPerPx) / Math.log(2));
+    }
+
+    /** The mip pyramid of a loaded map, built on first use. */
+    private SphereRaster.Tex texMip(String key) {
+        SphereRaster.Tex t = texMips.get(key);
+        if (t == null) {
+            int[] wh = texSize.get(key);
+            t = new SphereRaster.Tex(texPixels.get(key), wh[0], wh[1]);
+            texMips.put(key, t);
+        }
+        return t;
+    }
+
+    /**
+     * Map {@code key} at its file's full resolution, or null if the file is no wider than the
+     * working copy or is still loading. The first request starts a background load (synchronous
+     * in head-less renders) and the view repaints when it lands; until then the working copy is
+     * drawn, so a close-up sharpens a moment after you arrive rather than stalling on the way.
+     */
+    private TexLevel hiResTexture(String key) {
+        TexLevel t = texHi.get(key);
+        if (t != null) return t;
+        String file = texHiFile.get(key);
+        if (file == null || texHiPending.contains(key)) return null;
+        texHiPending.add(key);
+        Runnable load = () -> {
+            int[][] px = new int[1][]; int[] wh = new int[2];
+            boolean ok = loadRawTexture(file, 16384, px, wh);
+            Runnable store = () -> {
+                texHiPending.remove(key);
+                if (!ok) { texHiFile.remove(key); return; }
+                texHi.put(key, new TexLevel(px[0], wh[0], wh[1]));
+                while (texHi.size() > TEX_HI_KEEP) {
+                    Iterator<String> it = texHi.keySet().iterator();
+                    it.next(); it.remove();
+                }
+                repaint();
+            };
+            if (SYNC_TEXTURE_LOADS) store.run(); else SwingUtilities.invokeLater(store);
+        };
+        if (SYNC_TEXTURE_LOADS) { load.run(); return texHi.get(key); }
+        TEX_LOADER.execute(load);
+        return null;
+    }
+
+    /**
+     * The per-pixel shading of {@link #drawTexturedSphere}, one band of raster rows at a time so
+     * the bands can run on several cores. Each pixel is the centre of a device pixel (or of a
+     * raster cell over the pixel budget), mapped onto the unit sphere; its latitude and longitude
+     * in the body frame pick the texel, and the pixels straddling the limb get partial coverage.
+     */
+    /** Linear cloud-map value of the faint haze floor (code 0.12), which counts as clear sky. */
+    static final double CLOUD_FLOOR = 0.0134;
+    /**
+     * City-light gain in linear light. earth_night.jpg is NASA's Black Marble, a picture of the
+     * VIIRS night-time radiance. At the exposure that shows the day side, real city light (some
+     * 10⁻⁵ of sunlit ground) would be invisible, so the night side shows that picture as a
+     * dark-adapted eye would see it: brightened until a large city's core (the map's 99.9th
+     * percentile texel, 0.29) reaches about 3, which the tone curve takes to near white.
+     */
+    static final double NIGHT_GAIN = 10;
+
+    /**
+     * The Sun's disc seen through a planet's air (both renderers: this is the CPU's, the GPU
+     * shader mirrors it). The Sun sphere is drawn first, behind the planet; on its own a planet
+     * drawn over it would show it cut off by a straight-edged circle, the air in front of it a
+     * grey veil. The light that really comes through the limb is the Sun as each eye ray sees it
+     * along its own bent path (see {@link Atmosphere.Limb}): its transmittance dims and reddens
+     * it, and its bending shows the part of the disc already behind the planet, squashed into the
+     * lowest layers of air. So where the straight-line Sun lies behind a pixel of air the pixel
+     * hides it (it is made opaque) and adds the Sun as its bent rays see it instead, integrated
+     * over the pixel: finely across the limb, where transmittance and bending change within a few
+     * km, coarsely along it. Granulation, a few percent and only drawn on a disc hundreds of
+     * pixels across, is left out.
+     */
+    static final class SunBehind {
+        /** Sub-samples of a pixel along the limb. */
+        static final int ALONG = 4;
+        /** The unit direction from the eye to the Sun's centre (the sphere's line-of-sight frame). */
+        final double dx, dy, dz;
+        /**
+         * Squared chords |D − S|² between unit directions, which keep the Sun's small angles exact
+         * in the GPU's floats as cosines would not: of the Sun's angular radius α (a ray inside it
+         * meets the disc), of α plus a pixel (a pixel's ray inside it has some of the disc straight
+         * behind it), and of α plus the most bending and two pixels (a pixel further off gets none
+         * of its light). And sin² α.
+         */
+        final double chordA2, chordStraight2, chordZone2, sin2A;
+        /** tan of the angle per outline radius, the eye's distance (radii), the limb's rays. */
+        final double tanA, k;
+        final Atmosphere.Limb limb;
+        /** Sub-samples across the limb, and a pixel's width in impact parameter (radii). */
+        final int across;
+        final double cellB;
+
+        SunBehind(double[] dir, double alpha, double tanA, double k, Atmosphere.Limb limb, double pixQ, double cos2A) {
+            dx = dir[0]; dy = dir[1]; dz = dir[2];
+            double pixAng = pixQ * tanA;
+            chordA2 = chord2(alpha);
+            chordStraight2 = chord2(alpha + pixAng);
+            chordZone2 = chord2(alpha + limb.t[3] + 2 * pixAng);
+            sin2A = Math.sin(alpha) * Math.sin(alpha);
+            this.tanA = tanA; this.k = k; this.limb = limb;
+            cellB = pixQ * cos2A;
+            // Steps across the limb no coarser than 1/64 of the air's depth (Earth: 1.6 km).
+            across = (int) Math.max(4, Math.min(32, Math.ceil(cellB / ((limb.b1 - limb.b0) / 64))));
+        }
+
+        private static double chord2(double a) { double c = 2 * Math.sin(Math.min(Math.PI, a) / 2); return c * c; }
+
+        /** Does a pixel at impact parameter b need {@link #through}? */
+        boolean near(double b) { return b > limb.b0 - cellB && b < limb.b1 + cellB; }
+
+        /**
+         * The Sun's light (linear, the renderer's unit) through the pixel at (x, y) outline radii
+         * from the sphere's centre, {@code pixQ} outline radii wide, into {@code o}; true when part
+         * of the disc lies straight behind the pixel (it must then hide the Sun sphere drawn there).
+         * {@code lt} (4) and {@code sl} (3) are scratch.
+         */
+        boolean through(double x, double y, double pixQ, double[] o, double[] lt, double[] sl) {
+            o[0] = o[1] = o[2] = 0;
+            double tx = x * tanA, ty = y * tanA, in0 = 1 / Math.sqrt(1 + tx * tx + ty * ty);
+            double ex = tx * in0 - dx, ey = ty * in0 - dy, ez = -in0 - dz;
+            if (ex * ex + ey * ey + ez * ez > chordZone2) return false;
+            double rho = Math.hypot(x, y);
+            double ux = rho > 0 ? x / rho : 1, uy = rho > 0 ? y / rho : 0;
+            boolean straight = false;
+            double r = 0, g = 0, bl = 0;
+            for (int i = 0; i < across; i++) {
+                double du = ((i + 0.5) / across - 0.5) * pixQ;
+                for (int j = 0; j < ALONG; j++) {
+                    double dv = ((j + 0.5) / ALONG - 0.5) * pixQ;
+                    double sx = (x + ux * du - uy * dv) * tanA, sy = (y + uy * du + ux * dv) * tanA;
+                    double s2 = sx * sx + sy * sy, inv = 1 / Math.sqrt(1 + s2);
+                    double vx = sx * inv, vy = sy * inv, vz = -inv;      // the ray, from the eye
+                    ex = vx - dx; ey = vy - dy; ez = vz - dz;
+                    if (ex * ex + ey * ey + ez * ez < chordStraight2) straight = true;
+                    double b = k * Math.sqrt(s2) * inv;
+                    if (b < limb.b0) continue;                           // it meets the ground
+                    limb.at(b, lt);
+                    if (lt[3] > 0) {
+                        // Bent toward the planet: away from its closest point (sx, sy, s2)/√(s2(1+s2)).
+                        double pn = 1 / Math.sqrt(s2 * (1 + s2)), c = Math.cos(lt[3]), sn = Math.sin(lt[3]) * pn;
+                        ex = c * vx - sn * sx - dx; ey = c * vy - sn * sy - dy; ez = c * vz - sn * s2 - dz;
+                    }
+                    double c2 = ex * ex + ey * ey + ez * ez;
+                    if (c2 >= chordA2) continue;
+                    double sin2 = c2 * (1 - 0.25 * c2);                  // sin² of the angle from the Sun's centre
+                    SolarDisc.limb(Math.sqrt(Math.max(0, 1 - sin2 / sin2A)), sl);
+                    r += sl[0] * lt[0]; g += sl[1] * lt[1]; bl += sl[2] * lt[2];
+                }
+            }
+            double w = SolarDisc.RADIANCE / (across * ALONG);
+            o[0] = r * w; o[1] = g * w; o[2] = bl * w;
+            return straight;
+        }
+    }
+
+    static final class SphereShader {
+        int[] out; int stride; SphereRaster.Window win;
+        double invRx, invRy, rad;
+        double pX, pY, pZ, aX, aY, aZ, bX, bY, bZ;
+        int[] tex; int tw, th; double spin; boolean emissive;
+        double lx, ly, lz, lunarL; boolean sunLimb;
+        double phaseA = 1, shineA = 1;     // regolith's fall with phase, for sunlight and planetshine (LinearLight.regolithPhase)
+        double[] shine; double shineL;      // planetshine {dir xyz, linear rgb} or null
+        boolean doShadows; double[] occ; int occN; double sunAlpha;
+        boolean earthLike, oceanGlint; double hlx, hly, hlz;
+        int[] cloudTex; int cTw, cTh; double cloudSpin;
+        /** Open water (earth_water.png: 1 water, 0 land), or null to tell water by its blue. */
+        int[] waterTex; int wTw, wTh;
+        int[] nightTex; int nTw, nTh;
+        Atmosphere.Slice atmo; double lsx, lsy;   // the atmosphere's table (or null), the Sun's screen direction
+        Atmosphere.Fan fan;                        // per-ray tables for an eye near the planet (see airFan), or null
+        double airR = 1;                           // the air's outline, in disc radii
+        Lens lens;                                 // perspective (see Lens), or null: orthographic
+        double exposure = 1;                       // see SolarSystemSimulation.exposure
+        double irr = 1;                            // sunlight here relative to 1 AU (see nextIrr)
+        UmbraLight.Table umbra; double umbraScale; // light refracted into Earth's shadow (occluder 0), or null
+        SolarSystemSimulation meter;               // adds this body's light sums when metering, or null
+        SunBehind sun; double pixQ;                // the Sun behind the air (or null), a pixel's width (outline radii)
+
+        void rows(int y0, int y1) {
+            final double cx = win.cx, cy = win.cy;
+            final double[] np = new double[3], gr = new double[4], sky = new double[4];
+            final double[] ts = new double[4], es = new double[4], ub = new double[3];
+            final boolean air = atmo != null;
+            final double inner = rad > 0.5 ? (1 - 0.5 / rad) * (1 - 0.5 / rad) : 0;   // fully covered inside this r²
+            final double outer = air ? airR * airR                                      // nothing drawn outside this r²
+                                     : (1 + 0.5 / rad) * (1 + 0.5 / rad);
+            final boolean persp = lens != null;
+            final double[] ray = new double[6];
+            final float[] DEC = LinearLight.DECODE;
+            final double E = exposure;
+            final double[] sl = new double[3], lq = new double[2], ft = new double[4];
+            final boolean exact = persp && lens.exact;
+            final double[] st = new double[3], lt = new double[4];
+            double sumL = 0, sumL2 = 0, sumL3 = 0;
+            for (int iy = y0; iy < y1; iy++) {
+                final int rowBase = iy * stride;
+                final double ny0 = -(win.py(iy) - cy) * invRy;
+                for (int ix = 0; ix < win.rw; ix++) {
+                    int p = rowBase + ix;
+                    double nx = (win.px(ix) - cx) * invRx, ny = ny0;
+                    if (exact) { lens.local(nx, ny, lq); nx = lq[0]; ny = lq[1]; }
+                    final double qx = nx, qy = ny;
+                    double rr = nx * nx + ny * ny;
+                    if (rr >= outer) { out[p] = 0; continue; }          // outside the disc (and air) -> transparent
+                    // What the surface contributes to the pixel per channel (its coverage, times the
+                    // air's transmittance over it), the pixel's opacity, and the sky's own light.
+                    double fr, fg, fb, opacity, sr0 = 0, sg0 = 0, sb0 = 0, b = 0;
+                    double nz, mu = 0, vx = 0, vy = 0, vz = 1;   // mu: cos of the view angle at the surface; v: toward the eye
+                    if (persp) {
+                        // Perspective: the pixel's ray (see Lens) gives the impact parameter for the
+                        // air, the surface point it meets and the direction back to the eye.
+                        b = lens.ray(nx, ny, ray);
+                        mu = b < 1 ? Math.sqrt(1 - b * b) : 0;
+                        if (air && fan != null) {
+                            airAlongRay(fan, lens.k, lx, ly, lz, ray, b, mu, gr, sky, ft);
+                            fr = gr[0]; fg = gr[1]; fb = gr[2]; opacity = gr[3];
+                            sr0 = sky[0]; sg0 = sky[1]; sb0 = sky[2];
+                        } else if (air) {
+                            atmo.air(b, mu, nx * lsx + ny * lsy, Math.abs(nx * lsy - ny * lsx), gr, sky);
+                            fr = gr[0]; fg = gr[1]; fb = gr[2]; opacity = gr[3];
+                            sr0 = sky[0]; sg0 = sky[1]; sb0 = sky[2];
+                        } else {
+                            double cov = rr <= inner ? 1 : (1 - Math.sqrt(rr)) * rad + 0.5;
+                            if (cov <= 0) { out[p] = 0; continue; }
+                            if (cov > 1) cov = 1;
+                            fr = fg = fb = opacity = cov;
+                        }
+                        nx = ray[0]; ny = ray[1]; nz = ray[2];
+                        vx = ray[3]; vy = ray[4]; vz = ray[5];
+                    } else if (air) {
+                        b = Math.sqrt(rr);
+                        nz = b < 1 ? Math.sqrt(1.0 - rr) : 0;
+                        atmo.air(b, nz, nx * lsx + ny * lsy, Math.abs(nx * lsy - ny * lsx), gr, sky);
+                        fr = gr[0]; fg = gr[1]; fb = gr[2]; opacity = gr[3];
+                        sr0 = sky[0]; sg0 = sky[1]; sb0 = sky[2];
+                        if (b > 1) { nx /= b; ny /= b; }
+                    } else if (rr <= inner) {
+                        nz = Math.sqrt(1.0 - rr);
+                        fr = fg = fb = opacity = 1;
+                    } else {                                             // the limb: partial coverage
+                        double r = Math.sqrt(rr);
+                        double cov = (1 - r) * rad + 0.5;
+                        if (cov <= 0) { out[p] = 0; continue; }
+                        if (cov > 1) cov = 1;
+                        fr = fg = fb = opacity = cov;
+                        if (r > 1) { nx /= r; ny /= r; nz = 0; } else nz = Math.sqrt(1.0 - rr);
+                    }
+                    if (!persp) mu = nz;
+                    double lr = 0, lg = 0, lb = 0, ecl = 1;
+                    if (fr > 0 || fg > 0 || fb > 0) {
+                        double lat = SphereRaster.asin(nx * pX + ny * pY + nz * pZ);
+                        double lon = SphereRaster.atan2(nx * bX + ny * bY + nz * bZ, nx * aX + ny * aY + nz * aZ);
+                        // Frame longitude increases eastward (right-handed about the pole); the prime meridian
+                        // sits at frame longitude `spin`, and Greenwich is the map's centre column.
+                        double u = 0.5 + (lon - spin) * INV_2PI;
+                        u -= Math.floor(u);
+                        double v = 0.5 - lat / Math.PI;
+                        int rgb = SphereRaster.bilinear(tex, tw, th, u, v);
+                        int sr = (rgb >> 16) & 0xFF, sg = (rgb >> 8) & 0xFF, sb = rgb & 0xFF;
+                        if (emissive && sunLimb) {
+                            // The photosphere (SolarDisc): its true radiance, limb darkening per
+                            // channel, and granulation turning with the Sun.
+                            SolarDisc.limb(mu, sl);
+                            double q = Math.cos(lat), lo = lon - spin;
+                            double k = SolarDisc.RADIANCE * SolarDisc.granulation(q * Math.cos(lo), q * Math.sin(lo), Math.sin(lat), mu, rad);
+                            lr = sl[0] * k; lg = sl[1] * k; lb = sl[2] * k;
+                        } else if (emissive) {
+                            lr = DEC[sr]; lg = DEC[sg]; lb = DEC[sb];
+                        } else {
+                            // Linear light (see LinearLight): the map's codes decode to reflectance, the
+                            // surface's photometric function weighs the sunlight, and the cast shadow takes
+                            // the share of the Sun's disc the occluder hides (exact geometry). The shadow
+                            // dims sunlight only: planetshine and city lights carry on inside it.
+                            double d = nx * lx + ny * ly + nz * lz;
+                            double sun = LinearLight.photometric(Math.max(d, 0), mu, lunarL) * phaseA;
+                            double phot = sun;
+                            ecl = doShadows && sun > 0 ? eclipseFactor(nx, ny, nz, lx, ly, lz, occ, occN, sunAlpha) : 1;
+                            sun *= ecl;
+                            // Through air the direct sunlight is dimmed and reddened along its slant path,
+                            // and the sky adds diffuse light (the atmosphere's surface rows).
+                            double tr = 1, tg = 1, tb = 1, kr = sun, kg = sun, kb = sun;
+                            if (air) {
+                                atmo.surface(d, ts, es);
+                                tr = ts[0]; tg = ts[1]; tb = ts[2];
+                                kr = sun * tr + es[0] * ecl; kg = sun * tg + es[1] * ecl; kb = sun * tb + es[2] * ecl;
+                            }
+                            if (umbra != null && phot > 0) {         // sunlight bent into the shadow by Earth's air
+                                double wx = occ[0] - nx, wy = occ[1] - ny, wz = occ[2] - nz;
+                                double along = wx * lx + wy * ly + wz * lz;
+                                if (along > 0) {
+                                    double perp = Math.sqrt(Math.max(0, wx * wx + wy * wy + wz * wz - along * along));
+                                    umbra.at(perp * umbraScale, ub);
+                                    kr += phot * ub[0]; kg += phot * ub[1]; kb += phot * ub[2];
+                                }
+                            }
+                            if (shine != null) {
+                                double f = LinearLight.photometric(nx * shine[0] + ny * shine[1] + nz * shine[2], mu, shineL) * shineA;
+                                kr += shine[3] * f; kg += shine[4] * f; kb += shine[5] * f;
+                            }
+                            if (!earthLike) {
+                                lr = DEC[sr] * kr; lg = DEC[sg] * kg; lb = DEC[sb] * kb;
+                            } else {
+                                // --- Earth: clouds over surface, then light, then glint + night lights ---
+                                double cr = DEC[sr], cg = DEC[sg], cb = DEC[sb];
+                                double cloud = 0;
+                                if (cloudTex != null) {
+                                    double cu = 0.5 + (lon - cloudSpin) * INV_2PI; cu -= Math.floor(cu);   // same mapping as the surface
+                                    int cp = SphereRaster.bilinear(cloudTex, cTw, cTh, cu, v);
+                                    // The cloud map is a photo of white cloud over black: its linear value is the
+                                    // cover (less the faint haze floor).
+                                    cloud = (DEC[(cp >> 16) & 0xFF] + DEC[(cp >> 8) & 0xFF] + DEC[cp & 0xFF]) / 3.0;
+                                    cloud = clamp01((cloud - CLOUD_FLOOR) / (1 - CLOUD_FLOOR));
+                                    cr += (1 - cr) * cloud; cg += (1 - cg) * cloud; cb += (1 - cb) * cloud;
+                                }
+                                lr = cr * kr; lg = cg * kg; lb = cb * kb;
+
+                                // Sunglint on open water (the GEBCO water mask; without it, blue map
+                                // pixels), where cloud lets the Sun through: the Sun mirrored by the wave
+                                // facets (LinearLight.oceanGlint), dimmed by the eclipse and the air as the
+                                // rest of the direct sunlight is.
+                                double water = waterTex != null ? (SphereRaster.bilinear(waterTex, wTw, wTh, u, v) & 0xFF) / 255.0
+                                        : sb > sr + 8 && sb > sg + 4 ? 1 : 0;
+                                if (oceanGlint && sun > 0 && water > 0) {
+                                    double hx = hlx, hy = hly, hz = hlz;    // Blinn half-vector of the Sun and the eye
+                                    if (persp) {
+                                        hx = lx + vx; hy = ly + vy; hz = lz + vz;
+                                        double hn = Math.sqrt(hx * hx + hy * hy + hz * hz);
+                                        if (hn > 1e-9) { hx /= hn; hy /= hn; hz /= hn; }
+                                    }
+                                    double glint = LinearLight.oceanGlint(nx * hx + ny * hy + nz * hz, lx * hx + ly * hy + lz * hz, mu)
+                                            * water * (1 - cloud) * ecl;
+                                    lr += glint * tr; lg += glint * tg; lb += glint * tb;
+                                }
+                                // Night-side city lights (emissive), dimmed under cloud cover. Driven only by
+                                // the day/night terminator — an eclipse umbra darkens the ground but does not
+                                // switch city lights on, so a day-side umbra reads as a plain dark shadow disc.
+                                if (nightTex != null) {
+                                    double nightW = 1.0 - smoothstep(0.02, 0.22, Math.max(d, 0));
+                                    if (nightW > 0.001) {
+                                        nightW *= (1 - cloud * 0.7);
+                                        SphereRaster.bilinearLinear(nightTex, nTw, nTh, u, v, np);   // same longitude as surface
+                                        double nb = NIGHT_GAIN * nightW / irr;   // (not sunlight: irr is undone)
+                                        lr += np[0] * nb; lg += np[1] * nb; lb += np[2] * nb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    double se = air && b < 1 ? ecl : 1;                  // the Moon's shadow dims the air over it too
+                    double R = (lr * fr + sr0 * se) * irr, G = (lg * fg + sg0 * se) * irr, B = (lb * fb + sb0 * se) * irr;
+                    double Y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+                    sumL += Y; sumL2 += Y * Y; sumL3 += Y * Y * Y;
+                    if (sun != null && air && sun.near(b)) {             // the Sun through the air (not metered: it is the Sun's)
+                        if (sun.through(qx, qy, pixQ, st, lt, sl)) opacity = 1;
+                        R += st[0]; G += st[1]; B += st[2];
+                    }
+                    out[p] = pixel(R * E, G * E, B * E, opacity);
+                }
+            }
+            if (meter != null) meter.addMeter(sumL, sumL2, sumL3);
+        }
+
+        /**
+         * ARGB (not premultiplied) of a pixel whose light is linear (r, g, b), premultiplied by its
+         * coverage, and whose opacity is {@code a}: the light is encoded as it is (exact over black
+         * space), with the opacity raised to at least the encoded value so a glowing atmosphere,
+         * which adds more light than it hides, stays representable. Mirror of the GPU display pass.
+         */
+        static int pixel(double r, double g, double b, double a) {
+            int er = LinearLight.encode(r), eg = LinearLight.encode(g), eb = LinearLight.encode(b);
+            if (a >= 1) return 0xFF000000 | (er << 16) | (eg << 8) | eb;
+            int m = Math.max(er, Math.max(eg, eb));
+            int ai = Math.max((int) (a * 255 + 0.5), m);
+            if (ai <= 0) return 0;
+            if (ai >= 255) return 0xFF000000 | (er << 16) | (eg << 8) | eb;
+            double k = 255.0 / ai;
+            return (ai << 24) | (Math.min(255, (int) (er * k + 0.5)) << 16)
+                    | (Math.min(255, (int) (eg * k + 0.5)) << 8) | Math.min(255, (int) (eb * k + 0.5));
+        }
+    }
+
+    /** Rec. 709 luminance of a packed sRGB colour's linear light. */
+    static double lum(int rgb) {
+        float[] D = LinearLight.DECODE;
+        return 0.2126 * D[(rgb >> 16) & 0xFF] + 0.7152 * D[(rgb >> 8) & 0xFF] + 0.0722 * D[rgb & 0xFF];
     }
 
     /**
@@ -4946,110 +7103,6 @@ public class SolarSystemSimulation extends JPanel
         return factor;
     }
 
-    /**
-     * Perceptual darkening curve for a cast eclipse shadow. {@link #eclipseFactor} returns the
-     * true fraction of the Sun still visible (photometrically exact), but a partly-eclipsed
-     * patch of ground is still brightly lit — a 60%-covered Sun looks essentially normal from
-     * space, and only as totality approaches does the ground go dark. Rendering the raw fraction
-     * paints the whole penumbra (which spans roughly half of Earth) as a big grey blob. This
-     * curve keeps the penumbra bright and concentrates the visible shadow into the umbra and its
-     * immediate deep-partial surround — so the shadow reads as the thin track people recognise,
-     * not a continent-sized smudge. {@code visible} is 1 = full Sun, 0 = totality.
-     */
-    static double perceptualEclipse(double visible) {
-        double o = 1.0 - visible;                            // 0 = full sun, 1 = total
-        // Only near-total obscuration darkens appreciably; the broad partial penumbra stays bright,
-        // so the visible shadow hugs the umbra track instead of spreading across the disc.
-        double o2 = o * o, o6 = o2 * o2 * o2;                // ^6
-        return 1.0 - o6;
-    }
-
-    /** Reusable raster for the atmospheric limb glow (sized to the largest halo drawn). */
-    private BufferedImage atmoBuf;
-
-    /**
-     * Draw a thin atmospheric limb glow around a body: a scattering shell that
-     * peaks at the limb, bleeds a little past the disc, and is brightest on the
-     * Sun-facing edge (with faint airglow the rest of the way round). Blended
-     * <em>additively</em> so it brightens the lit limb of the disc and reads as
-     * one glow that hugs the edge, rather than a ring floating in the black.
-     *
-     * @param tint    RGB of the haze
-     * @param strength peak opacity (0..1)
-     * @param heightR  scale height as a fraction of planet radius
-     */
-    private void drawAtmosphere(Graphics2D g2, double px, double py, double pr,
-                                double lightDx, double lightDy,
-                                int[] tint, double strength, double heightR) {
-        if (tint == null || strength <= 0 || pr < 2) return;
-        // Glow profile centered ON the limb: a rim that reaches a little onto the disc
-        // (innerW) and only a thin bleed into space (H), so it hugs the surface instead
-        // of standing off as a separate arc.
-        double H = Math.max(0.008, heightR * 0.42);     // outer scale height (space side) - tight
-        double innerW = Math.max(0.030, heightR);       // how far the rim reaches onto the disc
-        double ext = 1.0 + 3.0 * H;                     // outer extent (~3 thin scale heights)
-        double halfPx = pr * ext;
-        // The glow is low-frequency, so a modest raster upscaled by the blit looks identical
-        // while costing far fewer per-pixel exp() evaluations.
-        int n = Math.min((int) Math.ceil(2 * halfPx) + 1, 384);
-        if (n < 8) return;
-        if (atmoBuf == null || atmoBuf.getWidth() != n) {
-            atmoBuf = new BufferedImage(n, n, BufferedImage.TYPE_INT_ARGB);
-        }
-        BufferedImage img = atmoBuf;
-        int[] out = ((DataBufferInt) img.getRaster().getDataBuffer()).getData();
-
-        double slen = Math.hypot(lightDx, lightDy);
-        double lsx = slen > 1e-9 ? lightDx / slen : 1.0;
-        double lsy = slen > 1e-9 ? lightDy / slen : 0.0;
-
-        double c = (n - 1) / 2.0;
-        double sPx = (2 * halfPx) / (n - 1);            // screen px per raster px
-        int tr = tint[0], tg = tint[1], tb = tint[2];
-
-        for (int iy = 0; iy < n; iy++) {
-            double dyPx = (iy - c) * sPx;
-            int row = iy * n;
-            for (int ix = 0; ix < n; ix++) {
-                double dxPx = (ix - c) * sPx;
-                double rPx = Math.sqrt(dxPx * dxPx + dyPx * dyPx);
-                double rUnit = rPx / pr;
-                if (rUnit > ext) { out[row + ix] = 0; continue; }
-                double dr = rUnit - 1.0;                 // signed distance from the limb
-                double density;
-                if (dr <= 0) {
-                    double t = -dr / innerW;             // 0 at limb -> 1 at inner edge
-                    density = t >= 1 ? 0 : (1 - t * t);  // brightest at the limb, onto the disc
-                } else {
-                    density = Math.exp(-dr / H);         // thin bleed just past the limb
-                }
-                if (density < 0.004) { out[row + ix] = 0; continue; }
-                double dot = rPx > 1e-6 ? (dxPx * lsx + dyPx * lsy) / rPx : 0.0;
-                double lit = 0.05 + 0.95 * clamp01(dot * 0.5 + 0.5);
-                lit *= lit;                              // concentrate toward the day limb
-                double a = clamp01(density * lit * strength);
-                if (a < 0.003) { out[row + ix] = 0; continue; }
-                double hot = Math.min(1.0, density) * 0.25;  // whiter at the very edge
-                int rr = (int) (tr + (255 - tr) * hot);
-                int gg = (int) (tg + (255 - tg) * hot);
-                int bb = (int) (tb + (255 - tb) * hot);
-                int ai = (int) (a * 255);
-                out[row + ix] = (ai << 24) | (rr << 16) | (gg << 8) | bb;
-            }
-        }
-
-        // Blit with the default (hardware-accelerated SrcOver) composite. A custom
-        // additive Composite forces a full read-back of the accelerated back-buffer
-        // every frame (the main cause of the ~1 fps stall); a bright, white-hot rim
-        // over SrcOver reads almost identically without that cost.
-        Object oldInterp = g2.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
-        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-        // Draw the n x n halo centered on the body (x, y, width, height overload).
-        g2.drawImage(img, (int) Math.round(px - halfPx), (int) Math.round(py - halfPx),
-                (int) Math.round(2 * halfPx), (int) Math.round(2 * halfPx), null);
-        if (oldInterp != null) g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, oldInterp);
-    }
-
     private static double clamp01(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
     /** Hermite smoothstep: 0 below {@code e0}, 1 above {@code e1}, eased in between. */
@@ -5059,110 +7112,14 @@ public class SolarSystemSimulation extends JPanel
         return t * t * (3 - 2 * t);
     }
 
-    /** Poles equal to ~0.2″ (the IAU poles precess slowly, so baked geometry stays valid for years). */
-    private static boolean samePole(double[] a, double[] b) {
-        return a != null && Math.abs(a[0] - b[0]) < 1e-6 && Math.abs(a[1] - b[1]) < 1e-6 && Math.abs(a[2] - b[2]) < 1e-6;
-    }
 
-    private SphereGeom buildSphereGeom(int n, double[] pole, int th) {
-        SphereGeom geom = new SphereGeom(n);
-        geom.pole = pole.clone();
-        double[] fr = bodyFrame(pole);
-        double pX = fr[0], pY = fr[1], pZ = fr[2];
-        double aX = fr[3], aY = fr[4], aZ = fr[5];
-        double bX = fr[6], bY = fr[7], bZ = fr[8];
-        double c = (n - 1) / 2.0, Rr = (n - 1) / 2.0;
-        for (int iy = 0; iy < n; iy++) {
-            for (int ix = 0; ix < n; ix++) {
-                int idx = iy * n + ix;
-                double nX = (ix - c) / Rr, nY = -(iy - c) / Rr;   // view y is up
-                double rr = nX * nX + nY * nY;
-                if (rr > 1.0) { geom.texY[idx] = -1; continue; }
-                double nZ = Math.sqrt(1.0 - rr);
-                double lat = Math.asin(nX * pX + nY * pY + nZ * pZ);
-                double lon = Math.atan2(nX * bX + nY * bY + nZ * bZ, nX * aX + nY * aY + nZ * aZ);
-                int ty = (int) ((0.5 - lat / Math.PI) * th);
-                if (ty < 0) ty = 0; else if (ty >= th) ty = th - 1;
-                geom.texY[idx] = ty;
-                geom.lon0[idx] = lon;
-                geom.nx[idx] = (float) nX;
-                geom.ny[idx] = (float) nY;
-                geom.nz[idx] = (float) nZ;
-            }
-        }
-        return geom;
-    }
-
-    /**
-     * Raytraced ringed planet (Saturn). One orthographic pass over the ring's
-     * bounding box renders the lit textured sphere and the textured ring together,
-     * resolving front/back occlusion by depth and casting real shadow rays:
-     * the planet shadows the ring (ring point -> Sun ray blocked by the sphere)
-     * and the ring shadows the planet (surface point -> Sun ray crossing the ring).
+    /*
+     * Raytraced ringed planet (Saturn, drawSaturn). One pass over the pixels of the ring
+     * system renders the lit textured sphere and the textured ring together, resolving
+     * front/back occlusion by depth and casting real shadow rays: the planet shadows the ring
+     * (ring point -> Sun ray blocked by the sphere) and the ring shadows the planet (surface
+     * point -> Sun ray crossing the ring).
      */
-    private RingGeom ringGeom;             // cached Saturn geometry (rebuilt on size change)
-    private BufferedImage ringBuf;         // reused raster for Saturn
-
-    /** Cached per-pixel geometry of the Saturn sphere+ring for a given raster size. */
-    private static final class RingGeom {
-        final int n; final double half;
-        final int[] sTexY;                 // sphere texture row, or -1 (no sphere at pixel)
-        final double[] sLon0;              // sphere base longitude
-        final float[] snx, sny, snz;       // sphere unit normal (= surface point)
-        final int[] ringARGB;              // ring base colour+alpha, or 0 (no ring at pixel)
-        final float[] rpx, rpy, rpz;       // ring point (planet-radius units)
-        final float[] rMag2;               // |ring point|^2
-        double[] pole;                     // Saturn's world spin pole the geometry was built for
-        RingGeom(int n, double half) {
-            this.n = n; this.half = half; int s = n * n;
-            sTexY = new int[s]; sLon0 = new double[s];
-            snx = new float[s]; sny = new float[s]; snz = new float[s];
-            ringARGB = new int[s]; rpx = new float[s]; rpy = new float[s]; rpz = new float[s];
-            rMag2 = new float[s];
-        }
-    }
-
-    private RingGeom buildRingGeom(int n, double half, int th, int[] lut, int lutN, double[] poleW) {
-        RingGeom G = new RingGeom(n, half);
-        G.pole = poleW.clone();
-        double[] fr = bodyFrame(poleW);
-        double pX = fr[0], pY = fr[1], pZ = fr[2];
-        double aX = fr[3], aY = fr[4], aZ = fr[5];
-        double bX = fr[6], bY = fr[7], bZ = fr[8];
-        double c = (n - 1) / 2.0;
-        for (int iy = 0; iy < n; iy++) {
-            double y = (-(iy - c) / c) * half;
-            for (int ix = 0; ix < n; ix++) {
-                double x = ((ix - c) / c) * half;
-                int idx = iy * n + ix;
-                double r2 = x * x + y * y;
-                if (r2 <= 1.0) {
-                    double zS = Math.sqrt(1.0 - r2);
-                    double lat = Math.asin(x * pX + y * pY + zS * pZ);
-                    double lon = Math.atan2(x * bX + y * bY + zS * bZ, x * aX + y * aY + zS * aZ);
-                    int ty = (int) ((0.5 - lat / Math.PI) * th); if (ty < 0) ty = 0; else if (ty >= th) ty = th - 1;
-                    G.sTexY[idx] = ty; G.sLon0[idx] = lon;
-                    G.snx[idx] = (float) x; G.sny[idx] = (float) y; G.snz[idx] = (float) zS;
-                } else {
-                    G.sTexY[idx] = -1;
-                }
-                if (lut != null && Math.abs(pZ) > 1e-6) {
-                    double zR = -(x * pX + y * pY) / pZ;
-                    double mag2 = x * x + y * y + zR * zR;
-                    double rad = Math.sqrt(mag2);
-                    if (rad >= RING_INNER && rad <= RING_OUTER) {
-                        int lc = lut[(int) (((rad - RING_INNER) / (RING_OUTER - RING_INNER)) * (lutN - 1))];
-                        if (((lc >>> 24) & 0xFF) > 0) {
-                            G.ringARGB[idx] = lc;
-                            G.rpx[idx] = (float) x; G.rpy[idx] = (float) y; G.rpz[idx] = (float) zR;
-                            G.rMag2[idx] = (float) mag2;
-                        }
-                    }
-                }
-            }
-        }
-        return G;
-    }
 
     /** Normal optical depth of the ring from the ring map's opacity (alpha = 1 − e^(−τ) face-on). */
     static double ringTau(int alpha255) {
@@ -5201,32 +7158,49 @@ public class SolarSystemSimulation extends JPanel
 
     private boolean drawSaturn(Graphics2D g2, double px, double py, double pr,
                                double spin, boolean emissive, boolean drawRing,
-                               double lx0, double ly0, double lz0) {
+                               double lx0, double ly0, double lz0, Atmosphere atmo, double sunAlpha) {
+        // The sunlight it gets and its map's calibration (see nextIrr, nextGain). The rings take
+        // the globe's calibration too: their brightness is set relative to the globe's map
+        // (refShade below), not from their measured reflectance.
+        double irr = emissive ? 1 : nextIrr * nextGain;
+        nextIrr = 1; nextGain = 1;
         if (!loadTexture("saturn")) return false;
-        int[] tex = texPixels.get("saturn");
-        int tw = texSize.get("saturn")[0], th = texSize.get("saturn")[1];
         int[] lut = drawRing ? loadRingLut() : null;
         int lutN = (lut != null) ? lut.length : 0;
+        if (emissive) atmo = null;
 
-        double half = (lut != null) ? RING_OUTER : 1.05;      // half-extent in planet radii
-        int n = Math.min((int) Math.ceil(2 * half * pr) + 1, RING_RASTER_CAP);
-        if (n < 4) return false;
+        // Seen along its own line of sight, in perspective from its true distance (see Lens).
+        final Lens lens = lensFor(px, py, pr);
+        final boolean persp = lens.persp();
+        // Half-extent in planet radii on screen: the rings lie inside a sphere of their outer
+        // radius, whose outline bounds them (the whole view when the eye is inside it).
+        double half = (lut != null) ? lens.screenOfB(RING_OUTER) : 1.05;
+        if (atmo != null) half = Math.max(half, lens.screenOfB(1 + atmo.top) + 1.5 / pr);
+        if ((int) Math.ceil(2 * Math.min(half, 1e4) * pr) + 1 < 4) return false;
+        noteSunOccluder(px, py, pr, emissive ? null : atmo);
+        // Shaded straight onto the screen's pixel grid over the part of the system on screen;
+        // culled before anything is shaded when none of it is.
+        SphereRaster.Window win = lens.exact
+                ? exactWindow(g2, lens, px, py, Math.max(lut != null ? RING_OUTER : 1.05, atmo != null ? 1 + atmo.top : 0))
+                : SphereRaster.window(g2, px, py, half * pr, half * pr, getWidth(), getHeight());
+        if (win == null) return true;
+        double radX = pr * win.sx, radY = pr * win.sy, rad = 0.5 * (radX + radY) / win.step;
+        double invRx = 1.0 / radX, invRy = 1.0 / radY;
 
-        // Geometry (sphere/ring hits, depths, normals) depends only on the raster
-        // size + fixed pole, so cache it; per frame only texture/lighting/shadows vary.
         double[] poleW = planetPole(5);
-        if (ringGeom == null || ringGeom.n != n || ringGeom.half != half || !samePole(ringGeom.pole, poleW)) {
-            ringGeom = buildRingGeom(n, half, th, lut, lutN, poleW);
-        }
-        RingGeom G = ringGeom;
-
         double[] fr = bodyFrame(poleW);
+        if (lens.m != null) { fr = fr.clone(); lens.turn(fr, 0); lens.turn(fr, 3); lens.turn(fr, 6); }
         double pX = fr[0], pY = fr[1], pZ = fr[2];
+        double aX = fr[3], aY = fr[4], aZ = fr[5];
+        double bX = fr[6], bY = fr[7], bZ = fr[8];
         double ln = Math.sqrt(lx0 * lx0 + ly0 * ly0 + lz0 * lz0);
         if (ln < 1e-9) ln = 1;
-        double lx = lx0 / ln, ly = ly0 / ln, lz = lz0 / ln;   // view-frame Sun direction (exact)
+        double[] Lv = { lx0 / ln, ly0 / ln, lz0 / ln };       // view-frame Sun direction (exact)
+        lens.turn(Lv, 0);                                     // ... along Saturn's line of sight
+        double lx = Lv[0], ly = Lv[1], lz = Lv[2];
         double lDotPole = lx * pX + ly * pY + lz * pZ;
-        final double amb = 0.10;
+        double lsn = Math.hypot(lx, ly);
+        final double lsx = lsn > 1e-12 ? lx / lsn : 1, lsy = lsn > 1e-12 ? ly / lsn : 0;
         // Ring photometry: a thin slab of single-scattering particles (Chandrasekhar's
         // Lommel–Seeliger slab). μ0 = sine of the Sun's elevation above the ring plane,
         // μ = the viewer's; τ (normal optical depth) comes from the ring map's opacity. The lit
@@ -5236,93 +7210,335 @@ public class SolarSystemSimulation extends JPanel
         double mu0 = Math.max(1e-4, Math.abs(lDotPole));
         double mu = Math.max(1e-3, Math.abs(pZ));
         boolean litSide = lDotPole * pZ > 0;
-        // Normalise so a mid-opacity ring lit and seen at 30° keeps the old look (shade 0.9).
-        final double refShade = 0.9 / ringReflect(0.5, 0.5, 0.5, true);
+        // Normalise so a mid-opacity ring lit and seen at 30° keeps the look it had when shading
+        // scaled display codes by 0.9 — about 0.9^2.2 in linear light.
+        final double refShade = Math.pow(0.9, 2.2) / ringReflect(0.5, 0.5, 0.5, true);
+        final boolean ringPlane = lut != null && (persp || Math.abs(pZ) > 1e-6);
+        final boolean ringShadow = lut != null && Math.abs(lDotPole) > 1e-6;
 
-        if (ringBuf == null || ringBuf.getWidth() != n) {
-            ringBuf = new BufferedImage(n, n, BufferedImage.TYPE_INT_ARGB);
+        // --- GPU: the same planet and rings, shaded by the sphere shader's ring mode at full
+        // device resolution. The overlay loses the disc (and its air) as for any body, and is
+        // dimmed under the rings by their opacity, so what was painted before Saturn shows
+        // through the ring gaps and the Cassini division as it would behind the CPU's rings. ---
+        if (gpuFrame != null) {
+            double radDev = 0.5 * (radX + radY);
+            double radDevTex = radDev * lens.nadirGain();
+            GLSphereRenderer.Sphere s = new GLSphereRenderer.Sphere();
+            s.x0 = win.x0; s.y0 = win.y0; s.w = win.w; s.h = win.h;
+            s.cx = win.cx; s.cy = win.cy; s.radX = radX; s.radY = radY;
+            s.tanA = lens.tanA; s.k = lens.k; s.lens = lens.exact ? lens : null;
+            TexLevel top = texFinest("saturn", radDevTex);
+            s.key = "saturn"; s.rgb = top.px(); s.texW = top.w(); s.texH = top.h(); s.lod = lod(top, radDevTex);
+            s.pole = new double[]{pX, pY, pZ};
+            s.a = new double[]{aX, aY, aZ};
+            s.b = new double[]{bX, bY, bZ};
+            s.light = Lv;
+            s.irr = irr;
+            s.spin = spin; s.cloudSpin = spin; s.emissive = emissive;
+            s.sunAlpha = sunAlpha;
+            double airOut = 1;
+            if (atmo != null) {
+                Atmosphere.Fan fan = airFan(atmo, lens, Lv, px, py, pr, sunAlpha, lens.cos2A / radDev);
+                s.atmo = fan != null ? fan.first() : atmo.slice(lz, sunAlpha, lens.cos2A / radDev);   // a pixel's width in b at the limb
+                s.fan = fan;
+                s.atmoKey = atmo.name; s.lsx = lsx; s.lsy = lsy;
+                airOut = lens.screenOfB(1 + s.atmo.topF);
+            }
+            if (lut != null) {
+                s.ringLut = lut; s.ringIn = RING_INNER; s.ringOut = RING_OUTER;
+                s.ringMu0 = mu0; s.ringMu = mu; s.ringLit = litSide; s.ringLDotPole = lDotPole;
+                s.ringRefShade = refShade; s.ringFill = RING_SHADOW_FILL;
+                s.ringPlane = ringPlane; s.ringShadow = ringShadow;
+            }
+            gpuFrame.gl().sphere(s);
+            if (lens.exact) clearFromOverlay(win, lens, radX, radY, airOut);
+            else clearFromOverlay(win.cx, win.cy, radX * airOut, radY * airOut);
+            if (ringPlane) dimOverlayUnderRings(win, lens, radX, radY, pX, pY, pZ, mu, lut);
+            return true;
         }
-        int[] out = ((DataBufferInt) ringBuf.getRaster().getDataBuffer()).getData();
 
-        int len = n * n;
-        for (int p = 0; p < len; p++) {
-            // --- Sphere ---
-            int sColor = 0; float zS = 0; boolean sHit = false;
-            int sTexY = G.sTexY[p];
-            if (sTexY >= 0) {
-                sHit = true; zS = G.snz[p];
-                double u = 0.5 + (G.sLon0[p] - spin) * INV_2PI; u -= Math.floor(u);
-                int tx = (int) (u * tw); if (tx >= tw) tx = tw - 1;
-                int rgb = tex[sTexY * tw + tx];
-                if (emissive) {
-                    sColor = rgb & 0xFFFFFF;
-                } else {
-                    float nx = G.snx[p], ny = G.sny[p], nz = zS;
-                    double d = nx * lx + ny * ly + nz * lz; if (d < 0) d = 0;
-                    double shade = amb + (1 - amb) * d;
-                    if (lut != null && Math.abs(lDotPole) > 1e-6) {   // ring shadow on planet
-                        double t = -(nx * pX + ny * pY + nz * pZ) / lDotPole;
-                        if (t > 0) {
-                            double hx = nx + t * lx, hy = ny + t * ly, hz = nz + t * lz;
-                            double rad = Math.sqrt(hx * hx + hy * hy + hz * hz);
-                            if (rad >= RING_INNER && rad <= RING_OUTER) {
-                                int a = (lut[(int) (((rad - RING_INNER) / (RING_OUTER - RING_INNER)) * (lutN - 1))] >>> 24) & 0xFF;
-                                // Sunlight crossing the ring slab obliquely: transmitted e^(−τ/μ0).
-                                shade *= Math.exp(-ringTau(a) / mu0);
+        // The atmosphere (see Atmosphere), as drawTexturedSphere shades it: its light and its
+        // dimming of the cloud deck under it, against the Sun's direction on screen.
+        final Atmosphere.Fan airFan = atmo != null ? airFan(atmo, lens, Lv, px, py, pr, sunAlpha, lens.cos2A / rad) : null;
+        final Atmosphere.Slice air = airFan != null ? airFan.first() : atmo != null ? atmo.slice(lz, sunAlpha, lens.cos2A / rad) : null;
+
+        // Per-frame tables over the ring map's 256 opacity levels: the line-of-sight opacity,
+        // the slab photometry and the sunlight let through to the planet depend only on the
+        // opacity and this frame's Sun and view elevations, so each is evaluated once per level
+        // instead of once per pixel.
+        final int[] losAlpha = new int[256];
+        final double[] ringShade = new double[256], sunThrough = new double[256];
+        for (int a = 0; a < 256; a++) {
+            double tau = ringTau(a);
+            losAlpha[a] = (int) Math.round(255 * (1 - Math.exp(-tau / mu)));
+            ringShade[a] = refShade * ringReflect(tau, mu0, mu, litSide);
+            sunThrough[a] = Math.exp(-ringTau(a) / mu0);
+        }
+
+        TexLevel t = texLevel("saturn", rad * lens.nadirGain());
+        final int[] tex = t.px(); final int tw = t.w(), th = t.h();
+        int[] out = SphereRaster.raster(win.rw, win.rh);
+        int stride = SphereRaster.stride();
+        final double inner = rad > 0.5 ? (1 - 0.5 / rad) * (1 - 0.5 / rad) : 0;
+        final double airR = air != null ? lens.screenOfB(1 + air.topF) : 1;
+        final double outer = air != null ? airR * airR : (1 + 0.5 / rad) * (1 + 0.5 / rad);
+        final double kEye = lens.k;
+        final double ringScale = (lutN - 1) / (RING_OUTER - RING_INNER);
+
+        final double E = viewExposure() * irr;           // all of Saturn's light is sunlight
+        final boolean meterOn = metering;
+        parallelRows(0, win.rh, win.rw, (y0, y1) -> {
+            double sumL = 0, sumL2 = 0, sumL3 = 0;
+            final double[] gr = new double[4], sky = new double[4], ts = new double[4], es = new double[4];
+            final double[] ray = new double[6], lq = new double[2], ft = new double[4];
+            final float[] DEC = LinearLight.DECODE;
+            for (int iy = y0; iy < y1; iy++) {
+                double y0r = -(win.py(iy) - win.cy) * invRy;
+                int rowBase = iy * stride;
+                for (int ix = 0; ix < win.rw; ix++) {
+                    double x = (win.px(ix) - win.cx) * invRx, y = y0r;
+                    if (lens.exact) { lens.local(x, y, lq); x = lq[0]; y = lq[1]; }
+                    // Perspective: this pixel's ray from the eye at (0, 0, k) — the surface point it
+                    // meets, its impact parameter and the way back to the eye (see Lens.ray).
+                    double bP = persp ? lens.ray(x, y, ray) : 0;
+                    // --- Sphere: coverage (anti-aliased limb), lit texture, ring shadow ---
+                    int sColor = 0, sCov = 0; double zS = 0;
+                    double r2 = x * x + y * y;
+                    if (air != null && r2 < outer) {
+                        // Through the air: the deck's share of the pixel per channel (coverage
+                        // times the air's transmittance), the pixel's opacity and the air's light.
+                        double b, nx, ny, nz, muv;
+                        if (persp) { b = bP; nx = ray[0]; ny = ray[1]; nz = ray[2]; muv = b < 1 ? Math.sqrt(1 - b * b) : 0; }
+                        else { b = Math.sqrt(r2); nx = x; ny = y; nz = b < 1 ? Math.sqrt(1.0 - r2) : 0; muv = nz; }
+                        if (airFan != null) airAlongRay(airFan, kEye, lx, ly, lz, ray, b, muv, gr, sky, ft);
+                        else air.air(b, muv, x * lsx + y * lsy, Math.abs(x * lsy - y * lsx), gr, sky);
+                        if (!persp && b > 1) { nx /= b; ny /= b; }
+                        // The rings' shadow falls on the gas over the deck as on the deck itself.
+                        double shade = ringShadow ? ringShadow(nx, ny, nz, lx, ly, lz, pX, pY, pZ, lDotPole, lut, ringScale, sunThrough) : 1;
+                        double R = sky[0] * shade, G = sky[1] * shade, B = sky[2] * shade;
+                        if (gr[0] > 0 || gr[1] > 0 || gr[2] > 0) {
+                            double lat = SphereRaster.asin(nx * pX + ny * pY + nz * pZ);
+                            double lon = SphereRaster.atan2(nx * bX + ny * bY + nz * bZ, nx * aX + ny * aY + nz * aZ);
+                            double u = 0.5 + (lon - spin) * INV_2PI; u -= Math.floor(u);
+                            int rgb = SphereRaster.bilinear(tex, tw, th, u, 0.5 - lat / Math.PI);
+                            double d = nx * lx + ny * ly + nz * lz;
+                            air.surface(d, ts, es);
+                            double sun = Math.max(d, 0) * shade;
+                            R += DEC[(rgb >> 16) & 0xFF] * (sun * ts[0] + es[0] * shade) * gr[0];
+                            G += DEC[(rgb >> 8) & 0xFF] * (sun * ts[1] + es[1] * shade) * gr[1];
+                            B += DEC[rgb & 0xFF] * (sun * ts[2] + es[2] * shade) * gr[2];
+                        }
+                        if (meterOn) {
+                            double Y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+                            sumL += Y; sumL2 += Y * Y; sumL3 += Y * Y * Y;
+                        }
+                        int argb = SphereShader.pixel(R * E, G * E, B * E, gr[3]);
+                        sCov = argb >>> 24; sColor = argb & 0xFFFFFF;
+                        zS = persp ? -Math.sqrt(nx * nx + ny * ny + (nz - kEye) * (nz - kEye)) : nz;   // nearer = larger
+                    } else if (r2 < outer) {
+                        double nx = x, ny = y, nz;
+                        sCov = 255;
+                        if (r2 <= inner) nz = Math.sqrt(1.0 - r2);
+                        else {
+                            double r = Math.sqrt(r2), cov = (1 - r) * rad + 0.5;
+                            sCov = cov <= 0 ? 0 : cov >= 1 ? 255 : (int) (cov * 255 + 0.5);
+                            if (r > 1) { nx /= r; ny /= r; nz = 0; } else nz = Math.sqrt(1.0 - r2);
+                        }
+                        if (persp) { nx = ray[0]; ny = ray[1]; nz = ray[2]; }
+                        if (sCov > 0) {
+                            zS = persp ? -Math.sqrt(nx * nx + ny * ny + (nz - kEye) * (nz - kEye)) : nz;
+                            double lat = SphereRaster.asin(nx * pX + ny * pY + nz * pZ);
+                            double lon = SphereRaster.atan2(nx * bX + ny * bY + nz * bZ, nx * aX + ny * aY + nz * aZ);
+                            double u = 0.5 + (lon - spin) * INV_2PI; u -= Math.floor(u);
+                            int rgb = SphereRaster.bilinear(tex, tw, th, u, 0.5 - lat / Math.PI);
+                            if (emissive) {
+                                sColor = rgb;
+                            } else {
+                                // Lambert in linear light: Saturn's measured Minnaert k is ≈ 1.
+                                double d = nx * lx + ny * ly + nz * lz; if (d < 0) d = 0;
+                                double shade = d;
+                                if (ringShadow) shade *= ringShadow(nx, ny, nz, lx, ly, lz, pX, pY, pZ, lDotPole, lut, ringScale, sunThrough);
+                                if (meterOn) {
+                                    double Y = shade * lum(rgb) * sCov / 255.0;
+                                    sumL += Y; sumL2 += Y * Y; sumL3 += Y * Y * Y;
+                                }
+                                sColor = LinearLight.scaleRGB(rgb, shade * E);
                             }
                         }
                     }
-                    sColor = shadeRGB(rgb, shade);
+
+                    // --- Ring: where this pixel's ray meets the ring plane ---
+                    int rColor = 0, rA = 0; double zR = 0;
+                    // Where the ring plane is met: (qx, qy, qz) in planet radii, and its depth (nearer = larger).
+                    double qx = x, qy = y, qz = 0; boolean hit = ringPlane;
+                    double rmu = mu; boolean rLit = litSide;           // view elevation over the rings, side seen
+                    if (ringPlane && persp) {
+                        double dn = -(pX * ray[3] + pY * ray[4] + pZ * ray[5]);   // pole · ray direction
+                        double tr = Math.abs(dn) > 1e-12 ? -pZ * kEye / dn : -1;
+                        hit = tr > 0;
+                        if (hit) {
+                            qx = -tr * ray[3]; qy = -tr * ray[4]; qz = kEye - tr * ray[5];
+                            zR = -tr;
+                            rmu = Math.max(1e-3, Math.abs(dn));
+                            rLit = lDotPole * -dn > 0;                  // the eye on the Sun's side of the plane
+                        }
+                    } else if (ringPlane) {
+                        zR = -(x * pX + y * pY) / pZ;
+                        qz = zR;
+                    }
+                    if (hit) {
+                        double mag2 = qx * qx + qy * qy + qz * qz;
+                        double rr = Math.sqrt(mag2);
+                        if (rr >= RING_INNER && rr <= RING_OUTER) {
+                            // Linear between the profile's samples, so the ringlets stay smooth up close.
+                            double f = (rr - RING_INNER) * ringScale;
+                            int i0 = (int) f, i1 = Math.min(lutN - 1, i0 + 1);
+                            int lc = lerpARGB(lut[i0], lut[i1], f - i0);
+                            int a0 = (lc >>> 24) & 0xFF;
+                            if (a0 > 0) {
+                                // Opacity along the line of sight grows as the rings turn edge-on.
+                                double rshade;
+                                if (persp) {                            // the view angle varies across the rings
+                                    double tau = ringTau(a0);
+                                    rA = (int) Math.round(255 * (1 - Math.exp(-tau / rmu)));
+                                    rshade = emissive ? 1.0 : refShade * ringReflect(tau, mu0, rmu, rLit);
+                                } else {
+                                    rA = losAlpha[a0];
+                                    rshade = emissive ? 1.0 : ringShade[a0];
+                                }
+                                if (!emissive) {                        // planet shadow on ring
+                                    double bb = qx * lx + qy * ly + qz * lz;
+                                    double cc = mag2 - 1.0;
+                                    double disc = bb * bb - cc;
+                                    // In the planet's shadow: the faint fill it had before linear
+                                    // light (0.04 of the display code). The real fill is light
+                                    // from Saturn's day side, not modelled yet.
+                                    if (disc > 0 && bb < 0) rshade *= RING_SHADOW_FILL;
+                                }
+                                if (meterOn) {
+                                    double Y = rshade * lum(lc) * rA / 255.0;
+                                    sumL += Y; sumL2 += Y * Y; sumL3 += Y * Y * Y;
+                                }
+                                rColor = LinearLight.scaleRGB(lc & 0xFFFFFF, rshade * (emissive ? 1 : E));
+                            }
+                        }
+                    }
+
+                    // --- Composite by depth (the nearer of sphere and ring goes over the other) ---
+                    int sPix = sCov > 0 ? (sCov << 24) | sColor : 0;
+                    int rPix = rA > 0 ? (rA << 24) | rColor : 0;
+                    int outc;
+                    if (sPix == 0) outc = rPix;
+                    else if (rPix == 0) outc = sPix;
+                    else if (zS >= zR) outc = overARGB(sPix, rPix);
+                    else outc = overARGB(rPix, sPix);
+                    out[rowBase + ix] = outc;
                 }
             }
+            if (meterOn) addMeter(sumL * irr, sumL2 * irr * irr, sumL3 * irr * irr * irr);
+        });
 
-            // --- Ring ---
-            int rColor = 0, rA = 0; float zR = 0; boolean rHit = false;
-            int rbase = G.ringARGB[p];
-            if (rbase != 0) {
-                rHit = true; zR = G.rpz[p];
-                int a0 = (rbase >>> 24) & 0xFF;
-                double tau = ringTau(a0);
-                // Opacity along the line of sight grows as the rings turn edge-on.
-                rA = (int) Math.round(255 * (1 - Math.exp(-tau / mu)));
-                double rshade = emissive ? 1.0 : refShade * ringReflect(tau, mu0, mu, litSide);
-                if (!emissive) {                                     // planet shadow on ring
-                    double bb = G.rpx[p] * lx + G.rpy[p] * ly + G.rpz[p] * lz;
-                    double cc = G.rMag2[p] - 1.0;
-                    double disc = bb * bb - cc;
-                    if (disc > 0 && bb < 0) rshade *= 0.04;
-                }
-                rColor = shadeRGB(rbase & 0xFFFFFF, Math.min(1.6, rshade));
-                if (rA <= 0) { rHit = false; }
-            }
-
-            // --- Composite by depth ---
-            int outc;
-            if (sHit && (!rHit || zS >= zR)) {
-                outc = 0xFF000000 | sColor;
-            } else if (sHit && rHit) {
-                int a = rA;
-                int sr = (sColor >> 16) & 0xFF, sg = (sColor >> 8) & 0xFF, sb = sColor & 0xFF;
-                int rr = (rColor >> 16) & 0xFF, rg = (rColor >> 8) & 0xFF, rb = rColor & 0xFF;
-                int or = (rr * a + sr * (255 - a)) / 255;
-                int og = (rg * a + sg * (255 - a)) / 255;
-                int ob = (rb * a + sb * (255 - a)) / 255;
-                outc = 0xFF000000 | (or << 16) | (og << 8) | ob;
-            } else if (rHit) {
-                outc = (rA << 24) | rColor;
-            } else {
-                outc = 0;
-            }
-            out[p] = outc;
-        }
-
-        Object oldInterp = g2.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
-        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-        double drawHalf = half * pr;
-        g2.drawImage(ringBuf, (int) Math.round(px - drawHalf), (int) Math.round(py - drawHalf),
-                (int) Math.round(2 * drawHalf), (int) Math.round(2 * drawHalf), null);
-        if (oldInterp != null) g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, oldInterp);
+        SphereRaster.blit(g2, win);
         return true;
+    }
+
+    /**
+     * Dim the GPU frame's overlay under Saturn's rings by their opacity along each pixel's line
+     * of sight, as drawing them over it would (see {@link #drawSaturn}): the same ray to the ring
+     * plane and the same profile, for just the overlay pixels that hold something.
+     */
+    private void dimOverlayUnderRings(SphereRaster.Window win, Lens lens, double radX, double radY,
+                                      double pX, double pY, double pZ, double mu, int[] lut) {
+        GpuFrame f = gpuFrame;
+        int[] ov = f.overlayPx();
+        int w = f.w();
+        int xa = Math.max(0, win.x0), xb = Math.min(w, win.x0 + win.w);
+        int ya = Math.max(0, win.y0), yb = Math.min(f.h(), win.y0 + win.h);
+        if (xa >= xb || ya >= yb) return;
+        final boolean persp = lens.persp();
+        final double k = lens.k, ix = 1.0 / radX, iy = 1.0 / radY;
+        final int lutN = lut.length;
+        final double ringScale = (lutN - 1) / (RING_OUTER - RING_INNER);
+        parallelRows(ya, yb, xb - xa, (y0, y1) -> {
+            double[] ray = new double[6], lq = new double[2];
+            for (int y = y0; y < y1; y++) {
+                int row = y * w;
+                double ny0 = -(y + 0.5 - win.cy) * iy;
+                for (int x = xa; x < xb; x++) {
+                    int p = ov[row + x];
+                    if (p == 0) continue;
+                    double nx = (x + 0.5 - win.cx) * ix, ny = ny0;
+                    if (lens.exact) { lens.local(nx, ny, lq); nx = lq[0]; ny = lq[1]; }
+                    double qx = nx, qy = ny, qz, rmu = mu;
+                    if (persp) {
+                        lens.ray(nx, ny, ray);
+                        double dn = -(pX * ray[3] + pY * ray[4] + pZ * ray[5]);
+                        if (Math.abs(dn) <= 1e-12) continue;
+                        double tr = -pZ * k / dn;
+                        if (tr <= 0) continue;
+                        qx = -tr * ray[3]; qy = -tr * ray[4]; qz = k - tr * ray[5];
+                        rmu = Math.max(1e-3, Math.abs(dn));
+                    } else {
+                        qz = -(nx * pX + ny * pY) / pZ;
+                    }
+                    double rr = Math.sqrt(qx * qx + qy * qy + qz * qz);
+                    if (rr < RING_INNER || rr > RING_OUTER) continue;
+                    double fr = (rr - RING_INNER) * ringScale;
+                    int i0 = (int) fr, i1 = Math.min(lutN - 1, i0 + 1);
+                    int a0 = (lerpARGB(lut[i0], lut[i1], fr - i0) >>> 24) & 0xFF;
+                    if (a0 == 0) continue;
+                    double ra = 1 - Math.exp(-ringTau(a0) / rmu);
+                    int kk = (int) ((1 - ra) * 256);
+                    int rb = (((p & 0x00FF00FF) * kk) >>> 8) & 0x00FF00FF;
+                    int ag = (((p >>> 8) & 0x00FF00FF) * kk) & 0xFF00FF00;
+                    ov[row + x] = ag | rb;
+                }
+            }
+        });
+    }
+
+    /**
+     * The share of sunlight the rings let through to Saturn's point n (view frame, planet radii)
+     * along the Sun's direction l: e^(−τ/μ0) where that ray crosses the ring slab, else 1.
+     */
+    private static double ringShadow(double nx, double ny, double nz, double lx, double ly, double lz,
+                                     double pX, double pY, double pZ, double lDotPole,
+                                     int[] lut, double ringScale, double[] sunThrough) {
+        double tt = -(nx * pX + ny * pY + nz * pZ) / lDotPole;
+        if (tt <= 0) return 1;
+        double hx = nx + tt * lx, hy = ny + tt * ly, hz = nz + tt * lz;
+        double hr = Math.sqrt(hx * hx + hy * hy + hz * hz);
+        if (hr < RING_INNER || hr > RING_OUTER) return 1;
+        int a = (lut[(int) ((hr - RING_INNER) * ringScale)] >>> 24) & 0xFF;
+        return sunThrough[a];                    // sunlight crossing the ring slab obliquely
+    }
+
+    /** Linear-light fill of the rings inside Saturn's shadow: 0.04 of a display code, as before. */
+    private static final double RING_SHADOW_FILL = Math.pow(0.04, 2.2);
+
+    /** {@code a + (b − a)·f} per channel (alpha included) of two ARGB colours. */
+    private static int lerpARGB(int a, int b, double f) {
+        if (a == b || f <= 0) return a;
+        int w = (int) (f * 256), iw = 256 - w;
+        int ag = ((((a >>> 8) & 0x00FF00FF) * iw + ((b >>> 8) & 0x00FF00FF) * w)) & 0xFF00FF00;
+        int rb = ((((a & 0x00FF00FF) * iw + (b & 0x00FF00FF) * w)) >>> 8) & 0x00FF00FF;
+        return ag | rb;
+    }
+
+    /** Source-over of two non-premultiplied ARGB colours. */
+    private static int overARGB(int src, int dst) {
+        int sa = src >>> 24;
+        if (sa == 255) return src;
+        int da = dst >>> 24;
+        if (sa == 0) return dst;
+        int ia = 255 - sa;
+        int oa = sa + (da * ia + 127) / 255;
+        if (oa <= 0) return 0;
+        int dw = da * ia;                                            // destination weight ×255
+        int r = (((src >> 16) & 0xFF) * sa * 255 + ((dst >> 16) & 0xFF) * dw) / (oa * 255);
+        int g = (((src >> 8) & 0xFF) * sa * 255 + ((dst >> 8) & 0xFF) * dw) / (oa * 255);
+        int b = ((src & 0xFF) * sa * 255 + (dst & 0xFF) * dw) / (oa * 255);
+        return (Math.min(255, oa) << 24) | (Math.min(255, r) << 16) | (Math.min(255, g) << 8) | Math.min(255, b);
     }
 
     /**
@@ -5592,9 +7808,8 @@ public class SolarSystemSimulation extends JPanel
         double maxRadius;
 
         if (zoomMode == 0) {                         // 0 = Planet fills the view
-            double desired = screen * 0.55;          // planet diameter ~55 % of the smaller side
-            maxRadius = RADIUS_M[i];
-            targetZoom = desired / (maxRadius * METERS_TO_PIXELS * 2);
+            maxRadius = RADIUS_M[i];                 // planet diameter ~55 % of the smaller side
+            targetZoom = zoomForDisc(maxRadius, screen * 0.275);
             targetZoom = Math.max(5.0, Math.min(targetZoom, MAX_ZOOM));
 
         } else if (zoomMode == 1) {                  // 1 = Planet + its moons
@@ -5789,17 +8004,49 @@ public class SolarSystemSimulation extends JPanel
         advanceFrame(dtReal);
     }
 
-    /** One simulation frame of {@code dtReal} real seconds (also driven directly for head-less renders). */
+    /**
+     * One simulation frame of {@code dtReal} real seconds (also driven directly for head-less renders).
+     *
+     * <p>The frame pipeline, in order:
+     * <ol>
+     *   <li>Input has already been handled by the Swing listeners on this same thread.</li>
+     *   <li>Clock: sim time advances by {@code dtReal × timeScale} (not at all when paused).</li>
+     *   <li>Physics: the bodies' states for the new instant ({@link #updateEphemeris}), skipped when
+     *       nothing they depend on changed. The N-body integration itself runs on its own fixed
+     *       0.5-day step ({@link NBodyEphemeris}) and each frame interpolates between steps, so the
+     *       physics never depends on the frame rate.</li>
+     *   <li>Camera and animation: following, auto-zoom, lessons, missions (real time).</li>
+     *   <li>Render: requested only if the picture can have changed ({@link #frameNeedsPaint}).
+     *       Painting culls what is off screen, draws the cached sky, then the bodies (each shaded
+     *       only over its visible device pixels, at a texture level matched to its size), then
+     *       labels and panels.</li>
+     * </ol>
+     */
     void advanceFrame(double dtReal) {
+        nextMeterFrame();                                       // what is painted after this tick is a new frame
+        if (cinema != null) { cinemaFrame(dtReal); return; }   // the script has the clock and the camera
+        if (shot != null) {                                     // a shot in place: likewise, while it plays
+            shotFrame(dtReal);
+            if (lessonStudio != null) lessonStudio.tick(dtReal);
+            repaint();
+            return;
+        }
 
         // When paused, sim time (and thus orbits + spin) freezes; the camera and
-        // UI animations still use real time below so they stay responsive.
+        // UI animations still use real time below so they stay responsive. A glide moves
+        // the clock itself, paused or not.
         double dtSim = simulationPaused ? 0.0 : dtReal * timeScale;
+        if (!Double.isNaN(glideTarget)) dtSim = glideStep(dtReal);
         simTimeSec += dtSim;
 
         // Every body's state for the new sim time: integrated planets / minor bodies, the
-        // theory-driven moons, and the Sun's barycentric offset (see updateEphemeris).
-        updateEphemeris();
+        // theory-driven moons, and the Sun's barycentric offset (see updateEphemeris). Skipped
+        // when nothing it depends on has changed since the last update (a paused clock).
+        long ek = ephemerisKey();
+        if (ek != lastEphemerisKey) {
+            updateEphemeris();
+            lastEphemerisKey = ek;
+        }
 
         /* ----- CAMERA & AUTO-ZOOM ----- */
         // A playing mission steers the camera onto its spacecraft (and paces the clock).
@@ -5837,11 +8084,9 @@ public class SolarSystemSimulation extends JPanel
             /* moon auto-zoom (unchanged) */
             if (autoZoomEnabled) {
                 double moonRadius = MOON_RADIUS_M[p][m];
-                double maxRadius = moonRadius * 1.5;
                 int screen = Math.min(getWidth(), getHeight());
-                double desired = screen * 0.6;
-                targetZoom = desired / (maxRadius * METERS_TO_PIXELS * 2);
-                targetZoom = Math.max(50.0, Math.min(targetZoom, 50000.0));
+                targetZoom = zoomForDisc(moonRadius, screen * 0.2);   // the moon's diameter 40 % of the view
+                targetZoom = Math.max(50.0, Math.min(targetZoom, FREE_MAX_ZOOM));
             }
 
         } else if (followingPlanet && cameraFocusIndex >= 0) {
@@ -5912,13 +8157,16 @@ public class SolarSystemSimulation extends JPanel
         if (lessonActive() && skyViewActive && lessonSkyGoal != null && lessonSteer) steerLessonSky(dtReal);
 
         /* ----- SMOOTH ZOOM INTERPOLATION ----- */
-        if (autoZoomEnabled) {
+        // Auto-framing glides in log scale: a flight from the whole system to one planet is a
+        // steady approach, not a lurch most of the way in the first frame.
+        if (autoZoomEnabled && Double.isNaN(zoomGoal) && targetZoom > 0 && currentZoom > 0) {
             double lerp = 1 - Math.exp(-ZOOM_SPEED * dtReal);
-            currentZoom += (targetZoom - currentZoom) * lerp;
+            currentZoom *= Math.exp(Math.log(targetZoom / currentZoom) * lerp);
         }
+        easeCamera(dtReal);
         if (earthExplorerActive) {
             double lerp = 1 - Math.exp(-ZOOM_SPEED * dtReal);
-            geZoom += (geTargetZoom - geZoom) * lerp;
+            geZoom *= Math.exp(Math.log(geTargetZoom / geZoom) * lerp);   // a steady descent, in log scale
             if (Math.abs(geTargetZoom - geZoom) < geTargetZoom * 1e-4) geZoom = geTargetZoom;  // settle → cache hits
             if (geTransition < 1.0) {                       // fly-in fade of the atmosphere + HUD
                 geTransition = Math.min(1.0, geTransition + dtReal / 0.45);
@@ -5926,17 +8174,109 @@ public class SolarSystemSimulation extends JPanel
         }
 
         if (lessonStudio != null) lessonStudio.tick(dtReal);
+        easeExposure(dtReal, dtSim);
+        easeLens(dtReal);
 
-        repaint();
+        if (frameNeedsPaint()) repaint();
+    }
+
+    /*
+     * Idle frames. With the clock paused and nothing moving, every frame would paint exactly the
+     * same picture, so the animation timer skips those paints: no CPU, GPU or fan for a still
+     * scene. A frame is painted whenever the clock runs; a lesson, the sky view, the Earth
+     * explorer or a mission is up; the camera, zoom, view angle, selection or window changed;
+     * or there was mouse or keyboard input anywhere in the app in the last 1.5 s (which covers
+     * every menu, button and toggle). Explicit repaint() calls (a texture or map tile arriving)
+     * are never skipped, and even a still scene repaints twice a second as a safety net.
+     */
+    private static volatile long lastInputNanos = System.nanoTime();
+    private long lastPaintNanos, lastPaintSig;
+    private static final long INPUT_GRACE_NS = 1_500_000_000L, IDLE_REPAINT_NS = 500_000_000L;
+
+    /** Record app-wide input, so the idle-frame check repaints while the user is doing anything. */
+    private static void watchInput() {
+        try {
+            Toolkit.getDefaultToolkit().addAWTEventListener(_ -> lastInputNanos = System.nanoTime(),
+                    AWTEvent.MOUSE_EVENT_MASK | AWTEvent.MOUSE_MOTION_EVENT_MASK | AWTEvent.MOUSE_WHEEL_EVENT_MASK
+                            | AWTEvent.KEY_EVENT_MASK | AWTEvent.WINDOW_EVENT_MASK | AWTEvent.COMPONENT_EVENT_MASK);
+        } catch (Throwable ignored) { }   // no listener: lastInputNanos never advances, and idle frames still repaint at 2 Hz
+    }
+
+    /** True if this tick should paint (see above). */
+    private boolean frameNeedsPaint() {
+        long now = System.nanoTime();
+        long sig = sceneSignature();
+        boolean live = !simulationPaused || lessonActive() || skyViewActive || earthExplorerActive
+                || missionPlayer.isActive() || now - lastInputNanos < INPUT_GRACE_NS;
+        if (live || sig != lastPaintSig || now - lastPaintNanos > IDLE_REPAINT_NS) {
+            lastPaintSig = sig;
+            lastPaintNanos = now;
+            return true;
+        }
+        return false;
+    }
+
+    /** A hash of what the 3-D view is drawn from (the clock, the camera, the view and the selection). */
+    private long sceneSignature() {
+        long h = 17;
+        double[] d = { simTimeSec, camX, camY, camZ, currentZoom, viewYawRad, viewPitchRad, timeScale };
+        for (double v : d) h = h * 31 + Double.doubleToLongBits(v);
+        int[] k = { getWidth(), getHeight(), selectedPlanet, selectedMoon, cameraFocusIndex, cameraFocusMoon,
+                followingPlanet ? 1 : 0, followingMoon ? 1 : 0, apparentPositions ? 1 : 0, gpuSpheres ? 1 : 0 };
+        for (int v : k) h = h * 31 + v;
+        return h;
+    }
+
+    /**
+     * False only when moon {@code m}'s whole orbit ring is certainly off screen, so its points
+     * (a satellite-theory solve each) need not be computed. The ring lies inside a sphere about
+     * the planet of twice the moon's apoapsis; that sphere's screen footprint is bounded using
+     * the largest perspective scale any point of it can have. Anything near or behind the eye
+     * is always drawn.
+     */
+    private boolean moonRingMayShow(int i, int m, double worldX, double worldY, double worldZ) {
+        double r = 2.0 * MOON_A_M[i][m] * (1.0 + moonEcc(i, m));
+        double camDist = cameraDistanceMeters();
+        double zc = viewDepth(worldX, worldY, worldZ);
+        if (camDist - (zc + r) < camDist * 0.01) return true;          // the sphere reaches near the eye
+        // Screen offset of a point = (view-plane offset) × (perspective scale at its depth). Over
+        // the sphere the offset spans centre ± r and the scale spans [far, near] scale, so the
+        // footprint lies within the products at those four corners.
+        double sC = perspScale(zc), sNear = perspScale(zc + r), sFar = perspScale(zc - r);
+        double w2 = getWidth() / 2.0, h2 = getHeight() / 2.0, mgn = 8;
+        double xc = (projX(worldX, worldY, worldZ) - w2) / sC, yc = (projY(worldX, worldY, worldZ) - h2) / sC;
+        double xlo = Math.min((xc - r) * sNear, (xc - r) * sFar), xhi = Math.max((xc + r) * sNear, (xc + r) * sFar);
+        double ylo = Math.min((yc - r) * sNear, (yc - r) * sFar), yhi = Math.max((yc + r) * sNear, (yc + r) * sFar);
+        return !(xhi < -w2 - mgn || xlo > w2 + mgn || yhi < -h2 - mgn || ylo > h2 + mgn);
+    }
+
+    /**
+     * True when a sphere of radius {@code r} at {@code (mx, my, mz)} lies wholly inside the
+     * outline of a sphere of radius {@code R} at {@code (px, py, pz)} as seen from the eye:
+     * the angle between their centres is less than the near sphere's angular radius less the
+     * far one's. Says nothing of which is nearer; the caller checks that.
+     */
+    private boolean hiddenBehind(double px, double py, double pz, double R, double mx, double my, double mz, double r) {
+        double d = cameraDistanceMeters();
+        double ex = camX + viewSinY * viewSinP * d, ey = camY + viewCosY * viewSinP * d, ez = camZ + viewCosP * d;
+        double ax = px - ex, ay = py - ey, az = pz - ez, bx = mx - ex, by = my - ey, bz = mz - ez;
+        double da = Math.sqrt(ax * ax + ay * ay + az * az), db = Math.sqrt(bx * bx + by * by + bz * bz);
+        if (da <= R || db <= r) return false;
+        double cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+        double sep = Math.atan2(Math.sqrt(cx * cx + cy * cy + cz * cz), ax * bx + ay * by + az * bz);
+        return sep < Math.asin(R / da) - Math.asin(r / db);
     }
 
     /**
      * Draw the moons of planet {@code i} (planet centre at world (worldX, worldY, worldZ), drawn at
      * (px, py) with radius pr). Called even when the planet itself is behind the camera, so that a
-     * view from beside a moon (with its planet behind the eye) still shows the moon.
+     * view from beside a moon (with its planet behind the eye) still shows the moon. {@code side}
+     * picks the moons: −1 those beyond the planet's centre (drawn before it, so its disc and air
+     * cover them), +1 the nearer ones (drawn after it), 0 all.
      */
     private void drawMoonBodies(Graphics2D g2, int i, double worldX, double worldY, double worldZ,
-                                double px, double py, double pr, double sunAngR, boolean planetOnScreen) {
+                                double px, double py, double pr, double sunAngR, boolean planetOnScreen, int side) {
+        double planetDepth0 = viewDepth(worldX, worldY, worldZ);
         for (int m = 0; m < MOON_A_M[i].length; m++) {
             // Solve moon position (3-D, including its own orbital inclination)
             double[] rel = moonRelPos(i, m);
@@ -5946,17 +8286,22 @@ public class SolarSystemSimulation extends JPanel
             double moonWorldY = planetY[i] + sunBarycenterY + ry;
             double moonWorldZ = planetZ[i] + rz;   // planet height + moon out-of-plane
             if (!inFront(moonWorldX, moonWorldY, moonWorldZ)) continue;   // moon behind the camera
+            if (side != 0 && (viewDepth(moonWorldX, moonWorldY, moonWorldZ) < planetDepth0) != (side < 0)) continue;   // the other pass
 
             double mpx = projX(moonWorldX, moonWorldY, moonWorldZ);
             double mpy = projY(moonWorldX, moonWorldY, moonWorldZ);
-            double mr = MOON_RADIUS_M[i][m] * perspScaleAt(moonWorldX, moonWorldY, moonWorldZ);   // true physical scale under perspective
+            double mr = discRadiusPx(MOON_RADIUS_M[i][m], moonWorldX, moonWorldY, moonWorldZ);   // its true outline under perspective
             double[] mL = viewLight(moonWorldX, moonWorldY, moonWorldZ);   // exact view-frame Sun direction
 
-            // Depth cue: a moon on the far side of the planet, projected inside its
-            // disc, is hidden behind it — skip it rather than drawing it on top.
+            // A moon on the far side of the planet whose whole disc lies inside the planet's,
+            // as seen from the eye, is hidden behind it: skip it rather than drawing it on top.
+            // Tested by angles at the eye, not by circles on screen: far off the axis a near
+            // planet's outline is no circle about its projected centre (low orbit, say, with
+            // the planet's centre far outside the picture).
             double moonDepth = viewDepth(moonWorldX, moonWorldY, moonWorldZ);
             double planetDepth = viewDepth(worldX, worldY, worldZ);
-            if (planetOnScreen && moonDepth < planetDepth && Math.hypot(mpx - px, mpy - py) < pr - mr) {
+            if (planetOnScreen && moonDepth < planetDepth
+                    && hiddenBehind(worldX, worldY, worldZ, RADIUS_M[i], moonWorldX, moonWorldY, moonWorldZ, MOON_RADIUS_M[i][m])) {
                 continue;
             }
 
@@ -5968,7 +8313,9 @@ public class SolarSystemSimulation extends JPanel
             String moonKey = MOON_NAMES[i][m].toLowerCase();
             boolean moonDrawn = false;
             if (mr > 2) {
-                String key = hasTexture(moonKey) ? moonKey : ensureFlatTexture(MOON_FLAT_RGB);
+                boolean titan = i == 5 && m == 0;   // the one moon with a thick (hazy) atmosphere
+                String key = hasTexture(moonKey) ? moonKey : ensureFlatTexture(titan ? TITAN_FLAT_RGB : MOON_FLAT_RGB);
+                Atmosphere mAtmo = showAtmosphere && shadingEnabled ? Atmosphere.forMoon(i, m) : null;
                 // Parent planet occludes the Sun -> shadow falls on the moon
                 // (a lunar eclipse when the moon crosses the planet's shadow).
                 // Occluder = the planet, at offset -rel from the moon, in the view frame,
@@ -5976,23 +8323,40 @@ public class SolarSystemSimulation extends JPanel
                 double ratio = MOON_SIZE_RATIO[i][m];
                 double invMr = 1.0 / (RADIUS_M[i] * ratio);
                 double[] mOcc = null;
+                UmbraLight.Table umbra = null;
+                boolean earthsMoon = i == EARTH_INDEX;
                 if (showEclipses && shadingEnabled) {
                     double[] pv = worldToView(-rx, -ry, -rz);   // planet relative to the moon, view frame
-                    double orad = 1.0 / ratio;
-                    double[] occP = { pv[0] * invMr, pv[1] * invMr, pv[2] * invMr, orad };
-                    double ocx = occP[0], ocy = occP[1], ocz = occP[2];
+                    // Earth's air passes light above UmbraLight.H_TOP_KM straight through: below
+                    // that it bends it into the shadow (added as umbra light), so the plain shadow
+                    // is cast by Earth that much larger.
+                    double orad = (1.0 / ratio) * (earthsMoon ? 1 + UmbraLight.H_TOP_KM / UmbraLight.R_KM : 1);
+                    double ocx = pv[0] * invMr, ocy = pv[1] * invMr, ocz = pv[2] * invMr;
                     double al = ocx * mL[0] + ocy * mL[1] + ocz * mL[2];
                     double pp = ocx * ocx + ocy * ocy + ocz * ocz - al * al;
-                    if (al > 0 && pp <= (orad + 1) * (orad + 1)) {   // Moon actually in the umbra
+                    double reach = orad + 1 + al * Math.tan(sunAngR);   // the penumbra's outer edge
+                    if (al > 0 && pp <= reach * reach) {               // the moon is in the shadow
                         mOcc = new double[]{ocx, ocy, ocz, orad};
+                        if (earthsMoon) umbra = UmbraLight.earth(al * RADIUS_M[i] * ratio / 1000.0, sunAngR);
                     }
                 }
+                nextUmbra = umbra; nextUmbraScale = ratio;
+                nextIrr = irradianceAt(moonWorldX, moonWorldY, moonWorldZ);
+                nextGain = moonGain(i, m);
                 boolean luna = i == EARTH_INDEX && m == 0;
                 moonDrawn = drawTexturedSphere(g2, key, mpx, mpy, mr,
                         luna ? lunaPole() : obliquityPole(MOON_OBLIQUITY_DEG),
                         luna ? lunaSpin(moonWorldX, moonWorldY, moonWorldZ) : spinAngle(MOON_ROTATION_H),
                         !shadingEnabled, mL[0], mL[1], mL[2],
-                        mOcc, mOcc != null ? 1 : 0, sunAngR);
+                        mOcc, mOcc != null ? 1 : 0, sunAngR, mAtmo,
+                        !titan, shadingEnabled ? planetshine(i, rx, ry, rz) : null);
+            }
+            if (!moonDrawn && skyCamera && shadingEnabled && mr > 0) {   // photographed: a point of its true light
+                boolean titan = i == 5 && m == 0;
+                drawPointBody(g2, hasTexture(moonKey) ? moonKey : ensureFlatTexture(titan ? TITAN_FLAT_RGB : MOON_FLAT_RGB),
+                        mpx, mpy, mr, mL[0], mL[1], mL[2], !titan,
+                        irradianceAt(moonWorldX, moonWorldY, moonWorldZ) * moonGain(i, m));
+                moonDrawn = true;
             }
             if (!moonDrawn) {   // sub-pixel moon: a simple dot
                 g2.setColor(Color.LIGHT_GRAY);
@@ -6000,7 +8364,7 @@ public class SolarSystemSimulation extends JPanel
             }
 
             g2.setColor(Color.WHITE);
-            g2.drawString(MOON_NAMES[i][m], (int)(mpx + mr + 4), (int)(mpy - mr - 2));
+            if (!(cinematicFrame || shot != null) || showLabels) g2.drawString(MOON_NAMES[i][m], (int)(mpx + mr + 4), (int)(mpy - mr - 2));
 
             if (followingPlanet && selectedMoon == m) {
                 g2.setColor(Color.YELLOW);
@@ -6010,12 +8374,85 @@ public class SolarSystemSimulation extends JPanel
     }
 
     /**
+     * Light that planet {@code i} reflects onto a moon at {@code (rx, ry, rz)} from its centre
+     * (world axes, metres): {view-frame unit direction to the planet, linear irradiance in
+     * r, g, b as a fraction of the sunlight's}, or null when negligible. The planet is treated
+     * as a Lambert sphere of its geometric albedo p seen at phase angle α from the moon, so the
+     * irradiance is p·(R/D)²·Φ(α) (exact for a sphere at normal incidence), coloured by the
+     * planet's mean surface colour. Jupiter lights Io's night side at about 1.5% of sunlight;
+     * earthshine on the Moon is about 10⁻⁴, far below what one exposure for the day side shows.
+     */
+    private double[] planetshine(int i, double rx, double ry, double rz) {
+        double d2 = rx * rx + ry * ry + rz * rz, R = RADIUS_M[i];
+        if (GEOM_ALBEDO[i] <= 0 || d2 <= R * R) return null;
+        double d = Math.sqrt(d2);
+        double sx = -planetX[i], sy = -planetY[i], sz = -planetZ[i];   // planet → Sun
+        double sn = Math.sqrt(sx * sx + sy * sy + sz * sz);
+        if (sn < 1e-9) return null;
+        double cosA = (rx * sx + ry * sy + rz * sz) / (d * sn);
+        double alpha = Math.acos(Math.max(-1, Math.min(1, cosA)));     // phase of the planet seen from the moon
+        double e = GEOM_ALBEDO[i] * (R * R / d2) * LinearLight.lambertPhase(alpha);
+        if (e < 1e-6) return null;
+        double[] hue = planetHue(i);
+        double[] v = worldToView(-rx / d, -ry / d, -rz / d);
+        return new double[]{v[0], v[1], v[2], e * hue[0], e * hue[1], e * hue[2]};
+    }
+
+    private final Map<Integer, double[]> planetHues = new HashMap<>();
+
+    /**
+     * Planet {@code i}'s mean colour in linear light, scaled to unit luminance (Rec. 709
+     * weights): its map's average, or its flat colour when it has no map.
+     */
+    private double[] planetHue(int i) {
+        double[] h = planetHues.get(i);
+        if (h != null) return h;
+        String key = NAMES[i].toLowerCase();
+        double r = 0, g = 0, b = 0; int n = 0;
+        int[] px = hasTexture(key) && loadTexture(key) ? texPixels.get(key) : null;
+        if (px != null) {
+            float[] dec = LinearLight.DECODE;
+            for (int k = 0; k < px.length; k += 61) {
+                int c = px[k];
+                r += dec[(c >> 16) & 0xFF]; g += dec[(c >> 8) & 0xFF]; b += dec[c & 0xFF]; n++;
+            }
+        } else {
+            int c = COLORS[i].getRGB();
+            r = LinearLight.DECODE[(c >> 16) & 0xFF]; g = LinearLight.DECODE[(c >> 8) & 0xFF]; b = LinearLight.DECODE[c & 0xFF]; n = 1;
+        }
+        double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / n;
+        h = lum > 1e-9 ? new double[]{r / n / lum, g / n / lum, b / n / lum} : new double[]{1, 1, 1};
+        planetHues.put(i, h);
+        return h;
+    }
+
+    /**
      * Position of moon {@code m} of planet {@code i} relative to the planet's centre, in world
      * axes (metres) — the real 3-D position, including the moon's tilt to the ecliptic (so
      * shadows land at real latitudes and eclipses happen only near a node). Earth's Moon comes
      * from the ELP/MPP02 lunar theory, every other moon from {@link SatelliteEphemeris}.
      */
-    private double[] moonRelPos(int i, int m) { return moonOffsetWorld(i, m, bodyTime(i)); }
+    private double[] moonRelPos(int i, int m) {
+        // Asked for several times per moon per frame (eclipse occluders, the body, the camera);
+        // the theory is evaluated once per moon per sim instant. Callers get their own copy.
+        double t = bodyTime(i);
+        if (moonMemo == null) {
+            moonMemo = new double[MOON_A_M.length][][];
+            moonMemoT = new double[MOON_A_M.length][];
+            for (int p = 0; p < MOON_A_M.length; p++) {
+                moonMemo[p] = new double[MOON_A_M[p].length][];
+                moonMemoT[p] = new double[MOON_A_M[p].length];
+            }
+        }
+        double[] v = moonMemo[i][m];
+        if (v == null || moonMemoT[i][m] != t) {
+            v = moonOffsetWorld(i, m, t);
+            moonMemo[i][m] = v; moonMemoT[i][m] = t;
+        }
+        return v.clone();
+    }
+    private double[][][] moonMemo;
+    private double[][] moonMemoT;
 
     /** {@link #moonRelPos} at an arbitrary sim time (used to trace the orbit ring). */
     private double[] moonOffsetWorld(int i, int m, double timeSec) {
@@ -6094,7 +8531,7 @@ public class SolarSystemSimulation extends JPanel
             selectedPlanet = 2; selectedMoon = -1;
             camX = planetX[2] + sunBarycenterX;
             camY = planetY[2] + sunBarycenterY;
-            currentZoom = (0.42 * screen) / (RADIUS_M[2] * METERS_TO_PIXELS);
+            currentZoom = zoomForDisc(RADIUS_M[2], 0.42 * screen);
         } else {
             followingPlanet = true; followingMoon = true;
             cameraFocusIndex = 2; cameraFocusMoon = 0;
@@ -6103,7 +8540,7 @@ public class SolarSystemSimulation extends JPanel
             moonCamX = planetX[2] + sunBarycenterX + rel[0];
             moonCamY = planetY[2] + sunBarycenterY + rel[1];
             camX = moonCamX; camY = moonCamY;
-            currentZoom = (0.30 * screen) / (MOON_RADIUS_M[2][0] * METERS_TO_PIXELS);
+            currentZoom = zoomForDisc(MOON_RADIUS_M[2][0], 0.30 * screen);
         }
         targetZoom = currentZoom;
         repaint();
@@ -6357,6 +8794,67 @@ public class SolarSystemSimulation extends JPanel
         geLat = 32.78; geLon = -96.80; geZoom = geTargetZoom = 4.5;
         writeShot(dir + "/shot_eclipse_texas.png", W, H);
         earthExplorerActive = false;
+
+        // Q–S) Atmospheres at the angles where scattering shows: Venus near inferior conjunction
+        //      (its haze lit from behind rings the night side), Earth back-lit, and a close-up of
+        //      Earth's limb (the surface under the haze at grazing angles).
+        goToSimTime(0.0);
+        focusPlanetHeadless(1, W, H, 0.55);
+        aimPhaseHeadless(1, 172);
+        writeShot(dir + "/shot_venus_crescent.png", W, H);
+        focusPlanetHeadless(2, W, H, 0.55);
+        aimPhaseHeadless(2, 150);
+        writeShot(dir + "/shot_earth_backlit.png", W, H);
+        focusPlanetHeadless(2, W, H, 6.0);
+        aimPhaseHeadless(2, 80);
+        {   // turn the camera, from where it is, toward the sunward limb: 93% of Earth's angular radius off its centre
+            double cd = cameraDistanceMeters();
+            double vx = viewSinY * viewSinP, vy = viewCosY * viewSinP, vz = viewCosP;    // target → eye
+            double ex = camX + vx * cd, ey = camY + vy * cd, ez = camZ + vz * cd;
+            double[] c = {camX - ex, camY - ey, camZ - ez};
+            double D = Math.sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+            for (int k = 0; k < 3; k++) c[k] /= D;
+            double[] sv = {sunBarycenterX - camX, sunBarycenterY - camY, -camZ};
+            double sc = sv[0] * c[0] + sv[1] * c[1] + sv[2] * c[2];
+            double[] q = {sv[0] - sc * c[0], sv[1] - sc * c[1], sv[2] - sc * c[2]};
+            double qn = Math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+            double b = 0.93 * Math.asin(RADIUS_M[2] / D);
+            double[] g = new double[3];
+            for (int k = 0; k < 3; k++) g[k] = Math.cos(b) * c[k] + Math.sin(b) * q[k] / qn;
+            double[] keep = {camX, camY, camZ, viewYawRad, viewPitchRad};
+            setViewPitch(Math.acos(-g[2]));
+            setViewYaw(Math.atan2(-g[0], -g[1]));
+            camX = ex + g[0] * cd; camY = ey + g[1] * cd; camZ = ez + g[2] * cd;
+            writeShot(dir + "/shot_earth_limb_closeup.png", W, H);
+            camX = keep[0]; camY = keep[1]; camZ = keep[2];
+            setViewYaw(keep[3]); setViewPitch(keep[4]);
+        }
+
+        // T–U) Up close through the perspective camera (see Lens): Earth from 1.2 radii up, less
+        //      than a hemisphere in view with the horizon curving through the corners, and Saturn
+        //      from a few radii out, its rings widening toward the eye.
+        focusPlanetHeadless(2, W, H, 1.0);
+        aimPhaseHeadless(2, 60);
+        currentZoom = zoomForEyeDistance(RADIUS_M[2] * 2.2);
+        writeShot(dir + "/shot_earth_close.png", W, H);
+        focusPlanetHeadless(5, W, H, 1.0);
+        aimPhaseHeadless(5, 35);
+        currentZoom = zoomForEyeDistance(RADIUS_M[5] * 3.2);
+        writeShot(dir + "/shot_saturn_close.png", W, H);
+        setViewPitch(0.0);
+        setViewYaw(0.0);
+    }
+
+    /**
+     * Turn the head-less camera edge-on to the ecliptic and round so that planet {@code i} is seen
+     * at phase angle {@code phaseDeg} (0 = full, 180 = the Sun straight behind it).
+     */
+    private void aimPhaseHeadless(int i, double phaseDeg) {
+        setViewPitch(Math.PI / 2);
+        double theta = Math.atan2(-planetY[i], -planetX[i]);    // planet → Sun, ecliptic plane
+        // Edge-on, the view-frame z of a world direction at angle θ is sin(θ + yaw): the Sun is
+        // seen at phase g when that is cos g.
+        setViewYaw(Math.asin(Math.cos(Math.toRadians(phaseDeg))) - theta);
     }
 
     /**
@@ -6371,9 +8869,12 @@ public class SolarSystemSimulation extends JPanel
         setSize(W, H);
         shadingEnabled = true; showLabels = true;
         setViewPitch(Math.toRadians(DEFAULT_VIEW_PITCH_DEG));
+        boolean events = Boolean.getBoolean("sss.missionshot.events");
         for (Missions.Mission m : Missions.all()) {
             if (parts.length > 1 && !java.util.Arrays.asList(parts).contains(m.id)) continue;
             missionPlayer.start(m);
+            missionPlayer.eventShots = false;              // the event frames as before; the shots below
+            if (events) { renderEventShots(m, dir, W, H); missionPlayer.stop(); continue; }
             int k = 0;
             for (Missions.Event e : m.timeline()) {
                 double lead = m.kind == Missions.Kind.LUNAR ? 90 : 1.5 * DAY;
@@ -6383,6 +8884,48 @@ public class SolarSystemSimulation extends JPanel
                 writeShot(String.format("%s/%s_%02d.png", dir, m.id, k++), W, H);
             }
             missionPlayer.stop();
+        }
+    }
+
+    /** Head-less: draw the frame off screen, as the app would each frame, so a metered exposure has its readings. */
+    void paintForMeter() {
+        if (!metering) return;
+        nextMeterFrame();
+        int w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
+        if (meterScratch == null || meterScratch.getWidth() != w || meterScratch.getHeight() != h)
+            meterScratch = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = meterScratch.createGraphics();
+        paint(g);
+        g.dispose();
+    }
+    private BufferedImage meterScratch;
+
+    /**
+     * Head-less frames of a mission's event shots ({@code -Dsss.missionshot.events=true}): each
+     * shot played in place from its start, a frame at every quarter of it, then one 2 s after it
+     * hands the view back to the player.
+     */
+    private void renderEventShots(Missions.Mission m, String dir, int W, int H) {
+        for (Missions.Event e : m.timeline()) {
+            if (e.shot == null) continue;
+            String id = e.title.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]+", "-");
+            goToSimTime(MissionPlayer.shotStart(e) - 30);
+            simulationPaused = false;
+            for (int f = 0; f < 60; f++) advanceFrame(1.0 / 30);
+            if (!new MissionHost().playShot(e.shot, e.sim, e.title, e.text, () -> { })) { System.err.println("  " + id + ": no shot"); continue; }
+            double d = shot.duration();
+            int q = 0;
+            for (int f = 0; ; f++) {
+                double t = f / 30.0;
+                if (shot == null || t >= q * d / 4 - 1e-9) {
+                    writeShot(String.format("%s/%s_%s_%d.png", dir, m.id, id, q), W, H);
+                    if (++q > 4 || shot == null) break;
+                }
+                advanceFrame(1.0 / 30);
+                paintForMeter();
+            }
+            for (int f = 0; f < 60; f++) { advanceFrame(1.0 / 30); paintForMeter(); }
+            writeShot(String.format("%s/%s_%s_after.png", dir, m.id, id), W, H);
         }
     }
 
@@ -6414,7 +8957,7 @@ public class SolarSystemSimulation extends JPanel
         camY = planetY[i] + sunBarycenterY;
         camZ = planetZ[i];                       // centre on the body's height above the ecliptic too
         double targetPr = frac * Math.min(w, h) / 2.0;
-        currentZoom = targetPr / (RADIUS_M[i] * METERS_TO_PIXELS);
+        currentZoom = zoomForDisc(RADIUS_M[i], targetPr);   // its outline, under perspective, is targetPr
     }
 
     /** Centre the camera on a moon and zoom so its disc spans {@code frac} of the view. */
@@ -6427,7 +8970,7 @@ public class SolarSystemSimulation extends JPanel
         camZ = planetZ[i] + rel[2];
         double moonR = MOON_RADIUS_M[i][m];
         double targetPr = frac * Math.min(w, h) / 2.0;
-        currentZoom = targetPr / (moonR * METERS_TO_PIXELS);
+        currentZoom = zoomForDisc(moonR, targetPr);
     }
 
     /** Render the current scene to an off-screen PNG. */
@@ -6446,7 +8989,983 @@ public class SolarSystemSimulation extends JPanel
         }
     }
 
+    // ===================== The cinema (scripts played live) =====================
+
+    /** The cinema while it is open (see {@link CinemaMode}), else null. */
+    CinemaMode cinema;
+    /** Everything the cinema changes, captured when it opens so leaving puts the app back. */
+    private Object[] cinemaSaved;
+    /** The exposure's metered part (stops) last used, held through a cut until the new scene is metered. */
+    private double cinemaAutoEv;
+    /** The highlights' ceiling (stops) read from the frame on screen (see Cinematic.AutoExposure#ceiling). */
+    private double cinemaCeiling = Double.POSITIVE_INFINITY;
+    /** Frames to wait before metering: the light sums of the frame on screen belong to the scene before a cut. */
+    private int cinemaMeterSkip, cinemaCuts;
+    private CinemaMode.Shot cinemaShot;
+
+    private final CinemaMode.Host cinemaHost = new CinemaMode.Host() {
+        @Override public void leave() { leaveCinema(); }
+        @Override public double clock() { return simTimeSec; }
+        @Override public double ev() { return Math.log(exposure) / Math.log(2); }
+        @Override public void repaint() { SolarSystemSimulation.this.repaint(); }
+    };
+
+    /** A body a script names that the app doesn't know, or null when it knows them all. */
+    private static String unknownBody(Cinematic.Script sc) {
+        for (Cinematic.Key k : sc.keys) {
+            if (bodyId(k.target) == null) return k.target;
+            if (k.from != null && bodyId(k.from) == null) return k.from;
+        }
+        return null;
+    }
+
+    /**
+     * Open the cinema on these shots: the app steps out of any lesson, mission, sky or Earth
+     * view, hides its panels, and from now on the scripts drive the clock, camera and exposure.
+     */
+    void enterCinema(java.util.List<CinemaMode.Shot> shots) {
+        for (CinemaMode.Shot s : shots) {
+            String bad = unknownBody(s.script());
+            if (bad != null) {
+                JOptionPane.showMessageDialog(this, "The script " + s.script().name + " names '" + bad
+                        + "', which isn't a body the app knows.", "Cinema", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+        }
+        if (cinema != null) leaveCinema();
+        if (lessonActive()) lessonStudio.exitLesson();
+        if (missionPlayer.isActive()) missionPlayer.stop();
+        if (earthExplorerActive) exitEarthExplorer();
+        if (skyViewActive) exitSkyView();
+        cinemaSaved = new Object[]{
+            showPlanetOrbits, showLabels, showOnlySelected, shadingEnabled, showAtmosphere, showRings,
+            timeScale, simulationPaused, simTimeSec, camX, camY, camZ, currentZoom, targetZoom,
+            autoZoomEnabled, followingPlanet, followingMoon, cameraFocusIndex, cameraFocusMoon,
+            selectedPlanet, selectedMoon, viewPitchRad, viewYawRad, skyCamera, exposure, focalK};
+        cinema = new CinemaMode(cinemaHost, shots);
+        cinemaShot = null;
+        cinemaAutoEv = 0;
+        cinemaCeiling = Double.POSITIVE_INFINITY;
+        cinemaMeterSkip = 1;
+        followingPlanet = followingMoon = false;
+        cameraFocusIndex = cameraFocusMoon = -1;
+        selectedPlanet = selectedMoon = -1;
+        cameraIsApproaching = moonCameraIsApproaching = false;
+        autoZoomEnabled = false; showOnlySelected = false;
+        zoomGoal = yawGoal = pitchGoal = Double.NaN;
+        spinYawV = spinPitchV = 0;
+        draggingView = false;
+        shadingEnabled = showAtmosphere = showRings = true;
+        simulationPaused = true;                     // the script keeps the clock
+        cinematicFrame = true;
+        if (sidebarPanel != null) sidebarPanel.setVisible(false);
+        if (searchBarPanel != null) searchBarPanel.setVisible(false);
+        Container p = getParent();
+        if (p != null) { p.revalidate(); p.repaint(); }
+        cinemaFrame(0);
+        requestFocusInWindow();
+    }
+
+    /** Close the cinema and put everything it changed back. */
+    void leaveCinema() {
+        if (cinema == null) return;
+        cinema = null;
+        Object[] s = cinemaSaved;
+        int k = 0;
+        showPlanetOrbits = (Boolean) s[k++]; showLabels = (Boolean) s[k++]; showOnlySelected = (Boolean) s[k++];
+        shadingEnabled = (Boolean) s[k++]; showAtmosphere = (Boolean) s[k++]; showRings = (Boolean) s[k++];
+        double ts = (Double) s[k++];
+        simulationPaused = (Boolean) s[k++];
+        goToSimTime((Double) s[k++]);
+        setTimeScaleAndSync(ts);
+        camX = (Double) s[k++]; camY = (Double) s[k++]; camZ = (Double) s[k++];
+        currentZoom = (Double) s[k++]; targetZoom = (Double) s[k++];
+        autoZoomEnabled = (Boolean) s[k++];
+        followingPlanet = (Boolean) s[k++]; followingMoon = (Boolean) s[k++];
+        cameraFocusIndex = (Integer) s[k++]; cameraFocusMoon = (Integer) s[k++];
+        selectedPlanet = (Integer) s[k++]; selectedMoon = (Integer) s[k++];
+        setViewPitch((Double) s[k++]); setViewYaw((Double) s[k++]);
+        skyCamera = (Boolean) s[k++]; exposure = (Double) s[k++]; focalK = (Double) s[k++];
+        cinemaSaved = null;
+        setViewRoll(0);
+        cinematicFrame = false;
+        metering = false;
+        lensFrameH = 0;
+        moonCamX = camX; moonCamY = camY;
+        cameraIsApproaching = moonCameraIsApproaching = false;
+        updateEphemeris();
+        computeBarycenter();
+        lastEphemerisKey = ephemerisKey();
+        updateTimeScaleLabel();
+        if (sidebarPanel != null) sidebarPanel.setVisible(uiPanelsVisible);
+        if (searchBarPanel != null) searchBarPanel.setVisible(uiPanelsVisible);
+        Container p = getParent();
+        if (p != null) { p.revalidate(); p.repaint(); }
+        requestFocusInWindow();
+        repaint();
+    }
+
+    /**
+     * One frame of the cinema: the shot time moves on, the exposure adapts to the light of the
+     * frame just shown (as the renderer's does from frame to frame), and the clock and camera
+     * are set from the script, in the frame the letterbox leaves.
+     */
+    private void cinemaFrame(double dt) {
+        CinemaMode c = cinema;
+        c.tick(dt);
+        Cinematic.Script sc = c.script();
+        if (c.cuts != cinemaCuts) { cinemaCuts = c.cuts; cinemaMeterSkip = 1; }   // a cut or a jump
+        if (sc.usesAuto()) {
+            if (cinemaMeterSkip > 0) cinemaMeterSkip--;
+            else {
+                cinemaCeiling = Cinematic.AutoExposure.ceiling(meterSums[1], meterSums[2]);
+                double m = Math.min(Cinematic.AutoExposure.metered(meterSums[0], meterSums[1]), cinemaCeiling);
+                c.ae.adapt(m, dt, sc.adapt, sc.clockAt(c.t) - sc.clockAt(Math.max(0, c.t - dt)));
+                if (!Double.isNaN(c.ae.ev)) cinemaAutoEv = c.ae.ev;
+            }
+        }
+        if (cinemaShot != c.shot()) {                // a new shot: its own settings
+            cinemaShot = c.shot();
+            showLabels = sc.labels; showPlanetOrbits = sc.orbits;
+            skyCamera = sc.skyCamera;
+            apertureBlades = sc.apertureBlades; apertureF = sc.apertureF; apertureCurve = sc.apertureCurve;
+            metering = sc.usesAuto();
+        }
+        lensFrameH = c.frame(getWidth(), getHeight())[3];
+        poseCinematic(sc, c.t);
+        lastEphemerisKey = ephemerisKey();
+        double ev = Cinematic.AutoExposure.capped(sc.evAt(c.t) + sc.autoAt(c.t) * cinemaAutoEv, cinemaCeiling, sc.autoAt(c.t));
+        exposure = Math.pow(2, ev);
+        repaint();
+    }
+
+    // ===================== Shots in place, clock glides and a lesson's exposure =====================
+
+    /**
+     * A short script played in place inside a lesson (a step's intro) or a mission (a shot of an
+     * event), or null. Unlike the cinema it keeps the app as it is — its panels, the lesson's text,
+     * the mission's track — and takes only the clock, the camera and the exposure, until it ends
+     * or the user takes the view (any key, click, drag or scroll).
+     */
+    private Cinematic.Script shot;
+    private double shotT;
+    /** A title card over the shot's opening seconds (a mission event), or null. */
+    private String shotTitle, shotSubtitle;
+    /** Told true when the shot played to its end, false when the user cut it short. */
+    private java.util.function.Consumer<Boolean> shotDone;
+    private final Cinematic.AutoExposure shotAe = new Cinematic.AutoExposure();
+    private int shotMeterSkip;
+    private double shotCeiling = Double.POSITIVE_INFINITY;
+    /** The lens the view had before the shot, eased back to after it (see {@link #easeLens}). */
+    private double shotFocal0 = FOCAL_K;
+    private boolean lensEasing;
+    /** The labels and orbits the view had before the shot (a shot shows its script's: none unless it asks). */
+    private boolean shotLabels0, shotOrbits0;
+    /** Whether the last frame painted was the 3-D view (not the sky or the Earth explorer): its exposure is one to adapt from. */
+    private boolean lastPaint3D;
+
+    boolean playingShot() { return shot != null; }
+
+    /** Size (m) a spacecraft is given as a script's body: {@code from apollo8 alt 0 km} is its own window. */
+    static final double CRAFT_RADIUS_M = 5;
+
+    /** The playing mission's craft named by its track file ("apollo8"), where it is now, or null. */
+    private double[] craftWorld(String name) {
+        Missions.Mission m = missionPlayer.active();
+        if (m == null) return null;
+        for (Missions.Craft c : m.craft)
+            if (c.file.equalsIgnoreCase(name)) return missionPlayer.craftWorld(c, simTimeSec);
+        return null;
+    }
+
+    /** The bodies a shot in place may name: the cinema's, and the playing mission's craft. */
+    private final Cinematic.Bodies shotBodies = new Cinematic.Bodies() {
+        @Override public double[] position(String name) {
+            double[] c = craftWorld(name);
+            return c != null ? c : cineBodies.position(name);
+        }
+        @Override public double radius(String name) { return craftWorld(name) != null ? CRAFT_RADIUS_M : cineBodies.radius(name); }
+        @Override public double sunAzimuth(String name) {
+            double[] q = position(name);
+            return Math.toDegrees(Math.atan2(sunBarycenterY - q[1], sunBarycenterX - q[0]));
+        }
+    };
+
+    /**
+     * Play a script snippet in place, its clock starting now (so {@code date +5m} is five minutes
+     * on). The planets it names are shown. {@code done} is told whether it played to the end;
+     * false (and nothing played) if the script has a mistake, which is printed.
+     */
+    boolean playShot(String text, String name, String title, String subtitle, java.util.function.Consumer<Boolean> done) {
+        return playShot(text, name, simTimeSec, title, subtitle, done);
+    }
+
+    /** {@link #playShot}, with the script's dates counted from {@code start} (sim s). */
+    boolean playShot(String text, String name, double start, String title, String subtitle,
+                     java.util.function.Consumer<Boolean> done) {
+        Cinematic.Script sc;
+        try {
+            sc = Cinematic.parse(text, name, start);
+            for (Cinematic.Key k : sc.keys) {
+                if (shotBodies.position(k.target) == null) throw new IllegalArgumentException("no body named '" + k.target + "'");
+                if (k.from != null && shotBodies.position(k.from) == null) throw new IllegalArgumentException("no body named '" + k.from + "'");
+            }
+        } catch (IllegalArgumentException e) {
+            System.err.println("Shot " + name + ": " + e.getMessage());
+            return false;
+        }
+        if (shot != null) endShot(false);
+        if (cinema != null || earthExplorerActive) return false;
+        for (Cinematic.Key k : sc.keys)
+            for (String b : new String[]{k.target, k.from}) {
+                int[] id = b == null ? null : bodyId(b);
+                if (id != null && id[0] >= 0) planetVisible[id[0]] = true;
+            }
+        glideTarget = Double.NaN;
+        shot = sc;
+        shotT = 0;
+        shotTitle = title;
+        shotSubtitle = subtitle;
+        shotDone = done;
+        if (!lensEasing) shotFocal0 = focalK;
+        lensEasing = false;
+        // A metered shot starts from the exposure on screen and adapts from there, as an eye would;
+        // after the sky view there is nothing to adapt from, and the first reading is taken at once.
+        shotAe.ev = lastPaint3D ? viewEv() - sc.evAt(0) : Double.NaN;
+        shotLabels0 = showLabels;
+        shotOrbits0 = showPlanetOrbits;
+        showLabels = sc.labels;
+        showPlanetOrbits = sc.orbits;
+        shotMeterSkip = 1;
+        shotCeiling = Double.POSITIVE_INFINITY;
+        metering = sc.usesAuto();
+        followingPlanet = followingMoon = false;
+        cameraFocusIndex = cameraFocusMoon = -1;
+        cameraIsApproaching = moonCameraIsApproaching = false;
+        autoZoomEnabled = false;
+        zoomGoal = yawGoal = pitchGoal = Double.NaN;
+        spinYawV = spinPitchV = 0;
+        shotFrame(0);
+        return true;
+    }
+
+    /** The user took the view: a shot in place stops where it is. */
+    void cutShot() { if (shot != null) endShot(false); }
+
+    /** One frame of a shot in place: like the cinema's, without its letterbox. */
+    private void shotFrame(double dt) {
+        Cinematic.Script sc = shot;
+        shotT = Math.min(sc.duration(), shotT + dt);
+        if (metering) {
+            if (shotMeterSkip > 0) shotMeterSkip--;
+            else {
+                shotCeiling = Cinematic.AutoExposure.ceiling(meterSums[1], meterSums[2]);
+                double m = Math.min(Cinematic.AutoExposure.metered(meterSums[0], meterSums[1]), shotCeiling);
+                shotAe.adapt(m, dt, sc.adapt, sc.clockAt(shotT) - sc.clockAt(Math.max(0, shotT - dt)));
+            }
+        }
+        lensFrameH = 0;
+        poseCinematic(sc, shotT, shotBodies);
+        lastEphemerisKey = ephemerisKey();
+        double w = sc.autoAt(shotT);
+        autoWeight = w;
+        evFixed = sc.evAt(shotT);
+        double ev = Cinematic.AutoExposure.capped(evFixed + w * (Double.isNaN(shotAe.ev) ? 0 : shotAe.ev), shotCeiling, w);
+        exposure = Math.pow(2, ev);
+        if (shotT >= sc.duration()) endShot(true);
+    }
+
+    private void endShot(boolean completed) {
+        if (shot == null) return;
+        shot = null;
+        showLabels = shotLabels0;
+        showPlanetOrbits = shotOrbits0;
+        // From here the view eases back to its own exposure and lens.
+        liveAe.ev = shotAe.ev;
+        liveCeiling = shotCeiling;
+        exposureEasing = true;
+        lensEasing = true;
+        java.util.function.Consumer<Boolean> d = shotDone;
+        shotDone = null;
+        shotTitle = shotSubtitle = null;
+        if (d != null) d.accept(completed);
+        repaint();
+    }
+
+    /** The shot's title card and a hint that any input takes the view back. */
+    private void paintShotCard(Graphics2D g) {
+        if (shot == null) return;
+        Graphics2D g2 = (Graphics2D) g.create();
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        int w = getWidth(), h = getHeight();
+        double t = shotT, d = shot.duration();
+        if (shotTitle != null && t < 5) {
+            float a = (float) Math.max(0, Math.min(1, Math.min(t / 0.6 + 0.2, (5 - t) / 1.0)));
+            g2.setFont(new Font(LessonStudio.UI_FONT, Font.BOLD, 26));
+            g2.setColor(new Color(1f, 1f, 1f, a));
+            g2.drawString(shotTitle, 40, h - 92);
+            if (shotSubtitle != null) {
+                g2.setFont(new Font(LessonStudio.UI_FONT, Font.PLAIN, 15));
+                g2.setColor(new Color(0.85f, 0.9f, 1f, 0.9f * a));
+                g2.drawString(shotSubtitle, 40, h - 66);
+            }
+        }
+        // A thin progress line and the hint, fading in after the first second.
+        float a = (float) Math.max(0, Math.min(1, (t - 0.8) / 0.6)) * 0.75f;
+        if (a > 0 && !(lessonStudio != null && lessonStudio.presenting())) {   // a lecture has its own progress
+            String hint = "Click or press any key to take the view";
+            g2.setFont(new Font(LessonStudio.UI_FONT, Font.PLAIN, 12));
+            int tw = g2.getFontMetrics().stringWidth(hint);
+            g2.setColor(new Color(0.8f, 0.86f, 0.95f, a));
+            g2.drawString(hint, (w - tw) / 2, h - 18);
+            g2.setColor(new Color(1f, 1f, 1f, 0.25f * a));
+            g2.fillRect((w - 160) / 2, h - 10, 160, 2);
+            g2.setColor(new Color(0.55f, 0.78f, 1f, a));
+            g2.fillRect((w - 160) / 2, h - 10, (int) Math.round(160 * Math.min(1, t / Math.max(1e-6, d))), 2);
+        }
+        g2.dispose();
+    }
+
+    // ---- Clock glides ----
+
+    /** The instant a glide of the clock is heading for (sim s), or NaN when none is under way. */
+    private double glideTarget = Double.NaN;
+    private double glideFrom, glideT, glideDur;
+
+    /**
+     * Move the clock to {@code target} over {@code seconds} of real time, speeding up and then
+     * slowing down (the rate goes as 1 − cos, from rest to rest), so a jump of a month shows the
+     * month going by. A jump ({@link #goToSimTime}) ends it; a paused clock glides all the same.
+     */
+    void glideTo(double target, double seconds) {
+        if (!(seconds > 0) || Math.abs(target - simTimeSec) < 1) { goToSimTime(target); return; }
+        glideFrom = simTimeSec;
+        glideTarget = target;
+        glideT = 0;
+        glideDur = seconds;
+    }
+
+    boolean gliding() { return !Double.isNaN(glideTarget); }
+
+    /** The glide's step (sim seconds) over {@code dt} seconds of real time. */
+    private double glideStep(double dt) {
+        glideT += dt;
+        double u = Math.min(1, glideT / glideDur);
+        double f = u - Math.sin(2 * Math.PI * u) / (2 * Math.PI);
+        double next = u >= 1 ? glideTarget : glideFrom + (glideTarget - glideFrom) * f;
+        if (u >= 1) glideTarget = Double.NaN;
+        return next - simTimeSec;
+    }
+
+    // ---- The exposure a lesson asks for ----
+
+    /** A lesson step's exposure: fixed stops on top of the view's own adaptation, and how much of it is metered (0 … 1). */
+    private double lessonEvGoal, lessonAutoGoal;
+    /** The exposure being eased toward that: its fixed part (stops) and metered share; the metered part itself is {@link #liveAe}. */
+    private double evFixed, autoWeight;
+    private final Cinematic.AutoExposure liveAe = new Cinematic.AutoExposure();
+    private double liveCeiling = Double.POSITIVE_INFINITY;
+    private int liveMeterSkip;
+    /** Set while the exposure is away from the app's own or moving; at rest it is left alone. */
+    private boolean exposureEasing;
+    /** How fast the view's exposure follows a step's new setting (s): an eye's iris and a camera's dial. */
+    static final double EXPOSURE_TAU = 0.6, LIVE_ADAPT_TAU = 0.5;
+
+    /** A lesson's exposure: {@code ev} stops over the view's own, metered in the share {@code auto} (0 … 1). */
+    void setLessonExposure(double ev, double auto) {
+        auto = Math.max(0, Math.min(1, auto));
+        if (ev == lessonEvGoal && auto == lessonAutoGoal) return;
+        if (auto > 0 && autoWeight == 0) {
+            // The meter starts from the exposure on screen, so the eye adapts from what it sees.
+            liveAe.ev = lastPaint3D ? Math.log(Math.max(1e-30, sunAdapt * bodyAdapt)) / Math.log(2) : Double.NaN;
+            liveMeterSkip = 1;
+            liveCeiling = Double.POSITIVE_INFINITY;
+        }
+        lessonEvGoal = ev;
+        lessonAutoGoal = auto;
+        exposureEasing = true;
+    }
+
+    /** The exposure of the frame on screen, in stops over the app's own look (0). */
+    double viewEv() { return Math.log(viewExposure()) / Math.log(2); }
+    /** The stops the frame on screen is exposed over the view's own (its body and Sun adaptation). */
+    double restEv() { return viewEv() - Math.log(restExposure) / Math.log(2); }
+
+    /** Ease the exposure toward the lesson's (or back to the app's own, 0 stops, outside one). */
+    private void easeExposure(double dt, double dtSim) {
+        if (!exposureEasing) return;
+        boolean lesson = lessonActive();
+        double goalEv = lesson ? lessonEvGoal : 0, goalW = lesson ? lessonAutoGoal : 0;
+        double k = -Math.expm1(-dt / EXPOSURE_TAU);
+        evFixed += (goalEv - evFixed) * k;
+        autoWeight += (goalW - autoWeight) * k;
+        if (Math.abs(goalEv - evFixed) < 1e-3) evFixed = goalEv;
+        if (Math.abs(goalW - autoWeight) < 1e-3) autoWeight = goalW;
+        metering = autoWeight > 0;
+        if (metering && !skyViewActive) {
+            if (liveMeterSkip > 0) liveMeterSkip--;
+            else {
+                liveCeiling = Cinematic.AutoExposure.ceiling(meterSums[1], meterSums[2]);
+                double m = Math.min(Cinematic.AutoExposure.metered(meterSums[0], meterSums[1]), liveCeiling);
+                liveAe.adapt(m, dt, LIVE_ADAPT_TAU, dtSim);
+            }
+        }
+        double ae = Double.isNaN(liveAe.ev) ? 0 : liveAe.ev;
+        exposure = Math.pow(2, Cinematic.AutoExposure.capped(evFixed + autoWeight * ae, liveCeiling, autoWeight));
+        if (evFixed == 0 && autoWeight == 0 && goalEv == 0 && goalW == 0) {   // back at the app's own: rest
+            exposure = 1;
+            exposureEasing = false;
+            liveAe.ev = Double.NaN;
+            liveCeiling = Double.POSITIVE_INFINITY;
+        }
+    }
+
+    /** After a shot, bring the lens and the picture's roll back to the app's own, gently. */
+    private void easeLens(double dt) {
+        if (!lensEasing) return;
+        double k = -Math.expm1(-dt / 0.35);
+        focalK = Math.exp(Math.log(focalK) + Math.log(shotFocal0 / focalK) * k);
+        double roll = viewRollRad * (1 - k);
+        if (Math.abs(Math.log(shotFocal0 / focalK)) < 1e-4 && Math.abs(roll) < 1e-4) {
+            focalK = shotFocal0;
+            roll = 0;
+            lensEasing = false;
+        }
+        setViewRoll(roll);
+    }
+
+    // ---- Recording a shot from the live view ----
+
+    /** Keys recorded from the live view (script lines), and the shot time of the last. */
+    private final java.util.List<String> recordedKeys = new ArrayList<>();
+    private double recordedT;
+    /** Seconds between recorded keys (edit the script to retime them). */
+    static final double RECORD_GAP_S = 5;
+    private String notice;
+    private long noticeUntil;
+
+    void flashNotice(String text) {
+        notice = text;
+        noticeUntil = System.nanoTime() + 4_000_000_000L;
+        repaint();
+    }
+
+    int recordedKeyCount() { return recordedKeys.size(); }
+
+    /**
+     * Record the view on screen as the next key of a shot: the body it is centred on, the view's
+     * height there, the camera's bearing from that body's Sun direction (so the lighting holds
+     * if the date is changed), its tilt, the date, the exposure on screen and the lens.
+     */
+    void recordCinemaKey() {
+        if (cinema != null) return;
+        if (skyViewActive || earthExplorerActive) { flashNotice("Keys are recorded from the 3-D view"); return; }
+        String target; double r;
+        if (followingMoon && cameraFocusIndex >= 0 && cameraFocusMoon >= 0) {
+            target = MOON_NAMES[cameraFocusIndex][cameraFocusMoon]; r = MOON_RADIUS_M[cameraFocusIndex][cameraFocusMoon];
+        } else if (followingPlanet && cameraFocusIndex >= 0) {
+            target = NAMES[cameraFocusIndex]; r = RADIUS_M[cameraFocusIndex];
+        } else {                                     // the body nearest the point the view turns about
+            target = "Sun"; r = SUN_RADIUS_M;
+            double best = Math.hypot(Math.hypot(camX - sunBarycenterX, camY - sunBarycenterY), camZ);
+            for (int i = 0; i < NAMES.length; i++) {
+                double[] q = cineBodies.position(NAMES[i]);
+                double d = Math.hypot(Math.hypot(camX - q[0], camY - q[1]), camZ - q[2]);
+                if (d < best) { best = d; target = NAMES[i]; r = RADIUS_M[i]; }
+            }
+        }
+        double h = getHeight();
+        double span = h / (currentZoom * METERS_TO_PIXELS);                  // the view's height at the target
+        double fov = Math.toDegrees(2 * Math.atan(0.5 * h / skyFocalPx()));  // the lens it is seen through
+        double yawDeg = Math.toDegrees(viewYawRad);
+        double bearing = target.equals("Sun") ? Double.NaN : 90 - yawDeg - cineBodies.sunAzimuth(target);
+        double t = recordedKeys.isEmpty() ? 0 : recordedT + RECORD_GAP_S;
+        recordedKeys.add(Cinematic.keyLine(t, target, span, r, bearing, yawDeg, Math.toDegrees(viewPitchRad),
+                simTimeSec, Math.log(viewExposure()) / Math.log(2), fov));
+        recordedT = t;
+        double[] q = cineBodies.position(target);
+        boolean off = Math.hypot(Math.hypot(camX - q[0], camY - q[1]), camZ - q[2]) > 0.05 * span;
+        flashNotice("Key " + recordedKeys.size() + " at " + Cinematic.num(t, 1) + " s on " + target
+                + (off ? " (centred on it)" : "") + " — F7 adds the next, F8 plays the shot");
+    }
+
+    /** The recorded keys as a script, or null when there are none. */
+    String recordedScript() {
+        if (recordedKeys.isEmpty()) return null;
+        StringBuilder b = new StringBuilder(Cinematic.header("A shot recorded on " + java.time.LocalDate.now()));
+        for (String k : recordedKeys) b.append(k).append('\n');
+        return b.toString();
+    }
+
+    void clearRecordedKeys() {
+        recordedKeys.clear();
+        recordedT = 0;
+        flashNotice("Recorded keys cleared");
+    }
+
+    /** Play the recorded keys in the cinema. */
+    void playRecorded() {
+        String text = recordedScript();
+        if (text == null) { flashNotice("Record a key or two first (F7)"); return; }
+        String name = "shot-" + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+        playScriptText(text, name, null);
+    }
+
+    /** Parse and play a script; a mistake in it is shown, not thrown. */
+    void playScriptText(String text, String name, File file) {
+        try {
+            Cinematic.Script sc = Cinematic.parse(text, name);
+            enterCinema(java.util.List.of(new CinemaMode.Shot(sc, file, null, null)));
+        } catch (IllegalArgumentException e) {
+            JOptionPane.showMessageDialog(this, "The script " + name + " has a mistake: " + e.getMessage(),
+                    "Cinema", JOptionPane.WARNING_MESSAGE);
+        }
+    }
+
+    /** Play a script file. */
+    void playScriptFile(File f) {
+        try {
+            playScriptText(java.nio.file.Files.readString(f.toPath()), f.getName().replaceFirst("\\.[^.]*$", ""), f);
+        } catch (java.io.IOException e) {
+            JOptionPane.showMessageDialog(this, "Could not read " + f + ": " + e.getMessage(), "Cinema", JOptionPane.WARNING_MESSAGE);
+        }
+    }
+
+    /**
+     * Find the coming events (two years from the clock) and play the tour of them (see
+     * {@link CinemaTour}). The search runs off the UI thread.
+     */
+    void playTour() {
+        double from = simTimeSec, to = from + 2 * 365.25 * 86400;
+        flashNotice("Finding the coming events…");
+        new SwingWorker<java.util.List<CinemaMode.Shot>, Void>() {
+            @Override protected java.util.List<CinemaMode.Shot> doInBackground() {
+                java.util.Set<EventFinder.Kind> kinds = java.util.EnumSet.of(EventFinder.Kind.ECLIPSE, EventFinder.Kind.TRANSIT,
+                        EventFinder.Kind.OPPOSITION, EventFinder.Kind.ELONGATION, EventFinder.Kind.CONJUNCTION);
+                return CinemaTour.shots(EventFinder.search(from, to, kinds), 8);
+            }
+            @Override protected void done() {
+                try {
+                    java.util.List<CinemaMode.Shot> shots = get();
+                    if (shots.isEmpty()) flashNotice("No events to show in the next two years");
+                    else { notice = null; enterCinema(shots); }
+                } catch (Exception e) {
+                    flashNotice("The event search failed: " + e.getMessage());
+                }
+            }
+        }.execute();
+    }
+
+    /** The notice and a render's progress, over the interactive view. */
+    private void drawNotice(Graphics2D g2) {
+        String job = CinemaMode.jobStatus();
+        boolean show = notice != null && System.nanoTime() < noticeUntil;
+        if (!show && job == null) return;
+        Font f0 = g2.getFont();
+        g2.setFont(f0.deriveFont(Font.BOLD, 13f));
+        FontMetrics fm = g2.getFontMetrics();
+        int y = 18;
+        for (String s : show ? (job != null ? new String[]{notice, job} : new String[]{notice}) : new String[]{job}) {
+            int w = fm.stringWidth(s) + 28, x = (getWidth() - w) / 2;
+            g2.setColor(new Color(12, 18, 32, 215));
+            g2.fillRoundRect(x, y, w, 30, 15, 15);
+            g2.setColor(new Color(225, 235, 250));
+            g2.drawString(s, x + 14, y + 20);
+            y += 36;
+        }
+        g2.setFont(f0);
+        if (show || CinemaMode.jobStatus() != null) repaintSoon();
+    }
+
+    /** Keep repainting while a notice fades or a render reports progress. */
+    private void repaintSoon() {
+        if (noticeTimer == null) {
+            noticeTimer = new Timer(250, _ -> repaint());
+            noticeTimer.setRepeats(false);
+        }
+        noticeTimer.restart();
+    }
+    private Timer noticeTimer;
+
+    // ===================== Cinematic renders =====================
+
+    /**
+     * {@code -Dsss.cine=<script>}: render a cinematic script (see {@link Cinematic}) to numbered
+     * PNG frames, and to an MP4 if ffmpeg is on the PATH, in {@code -Dsss.cine.out} (default
+     * {@code renders/<name>}). {@code -Dsss.cine.every=N} renders only every Nth frame, for a
+     * quick look. Returns false if the script can't be read or rendered.
+     */
+    private static boolean runCinematic(String path) {
+        Cinematic.Script sc;
+        try {
+            String text = java.nio.file.Files.readString(java.nio.file.Path.of(path));
+            String base = new File(path).getName().replaceFirst("\\.[^.]*$", "");
+            sc = Cinematic.parse(text, base);
+        } catch (Exception e) {
+            System.err.println("Cinematic script " + path + ": " + e.getMessage());
+            return false;
+        }
+        File out = new File(System.getProperty("sss.cine.out", "renders/" + sc.name));
+        int every = Math.max(1, Integer.getInteger("sss.cine.every", 1));
+        SolarSystemSimulation sim = new SolarSystemSimulation();
+        try {
+            return sim.renderCinematic(sc, out, every);
+        } catch (RuntimeException e) {
+            System.err.println("Cinematic render failed: " + e);
+            return false;
+        }
+    }
+
+    /** Bodies by name for a cinematic script: planets, moons and the Sun, where they stand now. */
+    private final Cinematic.Bodies cineBodies = new Cinematic.Bodies() {
+        @Override public double[] position(String name) {
+            int[] id = bodyId(name);
+            if (id == null) return null;
+            if (id[0] < 0) return new double[]{sunBarycenterX, sunBarycenterY, 0};
+            double x = planetX[id[0]] + sunBarycenterX, y = planetY[id[0]] + sunBarycenterY, z = planetZ[id[0]];
+            if (id[1] >= 0) {
+                double[] rel = moonRelPos(id[0], id[1]);
+                x += rel[0]; y += rel[1]; z += rel[2];
+            }
+            return new double[]{x, y, z};
+        }
+
+        @Override public double sunAzimuth(String name) {
+            double[] q = position(name);
+            return Math.toDegrees(Math.atan2(sunBarycenterY - q[1], sunBarycenterX - q[0]));
+        }
+
+        @Override public double radius(String name) {
+            int[] id = bodyId(name);
+            if (id == null) return Double.NaN;
+            return id[0] < 0 ? SUN_RADIUS_M : id[1] < 0 ? RADIUS_M[id[0]] : MOON_RADIUS_M[id[0]][id[1]];
+        }
+    };
+
+    /** {planet, moon} indices of a body name (moon −1 for a planet; planet −1 for the Sun), or null. */
+    private static int[] bodyId(String name) {
+        if (name.equalsIgnoreCase("Sun")) return new int[]{-1, -1};
+        for (int i = 0; i < NAMES.length; i++) if (NAMES[i].equalsIgnoreCase(name)) return new int[]{i, -1};
+        for (int i = 0; i < MOON_NAMES.length; i++)
+            for (int m = 0; m < MOON_NAMES[i].length; m++)
+                if (MOON_NAMES[i][m].equalsIgnoreCase(name)) return new int[]{i, m};
+        return null;
+    }
+
+    /**
+     * Set the clock and the camera to shot time {@code t}: the script's eye, direction and lens.
+     * The view turns about a point on the line of sight — the target, unless the eye is close to
+     * some body's surface, when it is a point no farther than 100 times that distance, so the
+     * camera's near limit (a thousandth of the way to that point) stays well short of the ground
+     * under a camera looking out from just above it. Where the turning point sits changes nothing
+     * else in the picture.
+     */
+    void poseCinematic(Cinematic.Script sc, double t) { poseCinematic(sc, t, cineBodies); }
+
+    void poseCinematic(Cinematic.Script sc, double t, Cinematic.Bodies bodies) {
+        simTimeSec = sc.clockAt(t);
+        updateEphemeris();
+        computeBarycenter();
+        Cinematic.Pose p = sc.poseAt(t, bodies);
+        focalK = p.focalK();
+        setViewYaw(Math.toRadians(p.yaw));
+        setViewPitch(Math.toRadians(p.pitch));
+        setViewRoll(Math.toRadians(p.roll));
+        double[] eye = p.eye();
+        double look = Math.min(p.dist, 100 * nearestSurfaceMeters(eye));
+        if (look >= p.dist) {
+            camX = p.x; camY = p.y; camZ = p.z;
+            int h = lensFrameH > 0 ? lensFrameH : getHeight();
+            currentZoom = targetZoom = h / (p.span * METERS_TO_PIXELS);
+        } else {
+            double vx = viewSinY * viewSinP, vy = viewCosY * viewSinP, vz = viewCosP;   // target → eye
+            camX = eye[0] - vx * look; camY = eye[1] - vy * look; camZ = eye[2] - vz * look;
+            currentZoom = targetZoom = focalPx() / (METERS_TO_PIXELS * look);
+        }
+    }
+
+    /** The distance (m) from a world point to the nearest surface of the Sun, a planet or a moon. */
+    private double nearestSurfaceMeters(double[] q) {
+        double best = Math.hypot(Math.hypot(q[0] - sunBarycenterX, q[1] - sunBarycenterY), q[2]) - SUN_RADIUS_M;
+        for (int i = 0; i < NAMES.length; i++) {
+            double x = planetX[i] + sunBarycenterX, y = planetY[i] + sunBarycenterY, z = planetZ[i];
+            best = Math.min(best, Math.hypot(Math.hypot(q[0] - x, q[1] - y), q[2] - z) - RADIUS_M[i]);
+            for (int m = 0; m < MOON_NAMES[i].length; m++) {
+                double[] r = moonRelPos(i, m);
+                best = Math.min(best, Math.hypot(Math.hypot(q[0] - x - r[0], q[1] - y - r[1]), q[2] - z - r[2]) - MOON_RADIUS_M[i][m]);
+            }
+        }
+        return Math.max(best, 1);
+    }
+
+    /**
+     * Render {@code sc} into {@code out}: every frame at its exact shot time, drawn at the
+     * script's supersampling and averaged over its sub-frames (see {@link Cinematic.Accum}),
+     * with the exposure the script asks for — fixed, or metered from the scene and adapted from
+     * frame to frame.
+     */
+    boolean renderCinematic(Cinematic.Script sc, File out, int every) {
+        for (Cinematic.Key k : sc.keys)
+            if (bodyId(k.target) == null) {
+                System.err.println("Cinematic script: no body named '" + k.target + "'");
+                return false;
+            }
+        out.mkdirs();
+        int ss = sc.supersample, W = sc.width * ss, H = sc.height * ss;
+        setSize(sc.width, sc.height);
+        shadingEnabled = true; showAtmosphere = true; showRings = true;
+        showLabels = sc.labels; showPlanetOrbits = sc.orbits;
+        skyCamera = sc.skyCamera;
+        apertureBlades = sc.apertureBlades; apertureF = sc.apertureF; apertureCurve = sc.apertureCurve;
+        cinematicFrame = true;
+        simulationPaused = true; autoZoomEnabled = false;
+        followingPlanet = followingMoon = false; cameraIsApproaching = moonCameraIsApproaching = false;
+        selectedPlanet = -1; selectedMoon = -1; showOnlySelected = false;
+        cameraFocusIndex = -1; cameraFocusMoon = -1;
+        metering = sc.usesAuto();
+
+        BufferedImage img = new BufferedImage(W, H, BufferedImage.TYPE_INT_RGB);
+        int[] px = ((DataBufferInt) img.getRaster().getDataBuffer()).getData();
+        Cinematic.AutoExposure ae = new Cinematic.AutoExposure();
+        double ceiling = Double.POSITIVE_INFINITY;
+        int frames = sc.frames();
+        System.out.printf("Rendering %s: %d frames of %d x %d at %.0f fps (%d x supersampled, %d sub-frames)%n",
+                sc.name, frames, sc.width, sc.height, sc.fps, ss, sc.samples);
+        if (metering) {   // the meter reads light before exposure: one look at the opening frame sets it
+            poseCinematic(sc, 0);
+            paintCinematic(img, ss);
+            ceiling = Cinematic.AutoExposure.ceiling(meterSums[1], meterSums[2]);
+            ae.adapt(Math.min(Cinematic.AutoExposure.metered(meterSums[0], meterSums[1]), ceiling), 0, 0);
+        }
+        long t0 = System.nanoTime();
+        for (int f = 0; f < frames; f += every) {
+            double t = f / sc.fps;
+            double auto = sc.autoAt(t);
+            double ev0 = sc.evAt(t) + auto * (Double.isNaN(ae.ev) ? 0 : ae.ev), ev;
+            Cinematic.Accum acc;
+            double sumL, sumL2, sumL3;
+            // The highlights' ceiling is read from the frame before; a frame whose own light
+            // turns out brighter (the Sun coming back from behind Earth) is shot again under its own.
+            for (int pass = 0; ; pass++) {
+                ev = Cinematic.AutoExposure.capped(ev0, ceiling, auto);
+                exposure = Math.pow(2, ev);
+                acc = new Cinematic.Accum(sc.width, sc.height, ss);
+                sumL = sumL2 = sumL3 = 0;
+                for (double ts : Cinematic.subFrameTimes(sc, f)) {
+                    poseCinematic(sc, ts);
+                    paintCinematic(img, ss);
+                    acc.add(px, W);
+                    sumL += meterSums[0]; sumL2 += meterSums[1]; sumL3 += meterSums[2];
+                }
+                if (!metering) break;
+                ceiling = Cinematic.AutoExposure.ceiling(sumL2, sumL3);
+                if (pass > 0 || Cinematic.AutoExposure.capped(ev0, ceiling, auto) > ev - 0.1) break;
+            }
+            if (metering) ae.adapt(Math.min(Cinematic.AutoExposure.metered(sumL, sumL2), ceiling), every / sc.fps, sc.adapt,
+                    sc.clockAt(Math.min(sc.duration(), t + every / sc.fps)) - sc.clockAt(t));
+            File file = new File(out, String.format("frame_%05d.png", f));
+            try { ImageIO.write(acc.image(), "png", file); }
+            catch (Exception e) { System.err.println("Could not write " + file + ": " + e); return false; }
+            if (f % Math.max(every, (int) Math.round(sc.fps)) == 0 || f + every >= frames)
+                System.out.printf("  frame %d / %d  (t = %.2f s, %+.1f EV)%n", f + 1, frames, t, ev);
+        }
+        System.out.printf("Rendered %d frames in %.1f s into %s%n", (frames + every - 1) / every,
+                (System.nanoTime() - t0) / 1e9, out.getPath());
+        if (every == 1) encodeVideo(sc, out);
+        return true;
+    }
+
+    /** Draw the current scene into {@code img} at {@code ss}× the view's size. */
+    private void paintCinematic(BufferedImage img, int ss) {
+        nextMeterFrame();
+        Graphics2D g = img.createGraphics();
+        g.setColor(Color.BLACK);
+        g.fillRect(0, 0, img.getWidth(), img.getHeight());
+        g.scale(ss, ss);
+        paintComponent(g);
+        g.dispose();
+    }
+
+    /** Join the frames into an H.264 MP4 if the script allows it and ffmpeg is on the PATH. */
+    private static void encodeVideo(Cinematic.Script sc, File out) {
+        if (sc.video.equals("off")) return;
+        File mp4 = new File(out, sc.name + ".mp4");
+        java.util.List<String> cmd = java.util.List.of("ffmpeg", "-y", "-loglevel", "error",
+                "-framerate", String.valueOf(sc.fps), "-i", new File(out, "frame_%05d.png").getPath(),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", "-movflags", "+faststart", mp4.getPath());
+        try {
+            Process pr = new ProcessBuilder(cmd).inheritIO().start();
+            if (pr.waitFor() == 0) System.out.println("Video: " + mp4.getPath());
+            else System.err.println("ffmpeg failed; the frames are in " + out.getPath());
+        } catch (Exception e) {
+            if (sc.video.equals("on")) System.err.println("No video: ffmpeg is not on the PATH (" + e.getMessage() + ")");
+            else System.out.println("(ffmpeg not found: frames only)");
+        }
+    }
+
+    /**
+     * {@code -Dsss.bench}: time whole frames (the per-frame update, then the paint) in typical
+     * views with the clock running at its default rate, so the numbers reflect what the app does
+     * while you watch it. The animation timer is not started in this mode, so nothing else moves
+     * the clock or the camera mid-measurement.
+     */
+    private static void runBench() {
+        final int W = 1600, H = 1000;
+        SolarSystemSimulation p = new SolarSystemSimulation();
+        p.setSize(W, H);
+        p.computeBarycenter();
+        BufferedImage bi = new BufferedImage(W, H, BufferedImage.TYPE_INT_RGB);
+        Graphics2D bg = bi.createGraphics();
+        record Scene(String label, Runnable setup) { }
+        java.util.List<Scene> scenes = new java.util.ArrayList<>();
+        double[] fracs = {0.55, 0.85, 1.6, 6.0};   // Earth fits / fills / overfills / close to the ground
+        String[] labels = {"Earth fits", "Earth fills", "Earth overfills", "Earth close-up"};
+        for (int c = 0; c < fracs.length; c++) {
+            double frac = fracs[c];
+            scenes.add(new Scene(labels[c], () -> p.benchFollow(2, -1, frac * H / (RADIUS_M[2] * METERS_TO_PIXELS))));
+        }
+        scenes.add(new Scene("Moon fills", () -> p.benchFollow(2, 0, 0.85 * H / (MOON_RADIUS_M[2][0] * METERS_TO_PIXELS))));
+        scenes.add(new Scene("Jupiter system", () -> p.benchFollow(4, -1, 0.04 * H / (RADIUS_M[4] * METERS_TO_PIXELS))));
+        scenes.add(new Scene("Saturn fills", () -> p.benchFollow(5, -1, 0.35 * H / (RADIUS_M[5] * METERS_TO_PIXELS))));
+        scenes.add(new Scene("Inner system", () -> {
+            p.benchFollow(-1, -1, 0.45 * H / (3.3 * AU * METERS_TO_PIXELS));
+            p.setViewPitch(Math.toRadians(32));
+        }));
+        scenes.add(new Scene("Outer system", () -> {
+            p.benchFollow(-1, -1, 0.45 * H / (42.0 * AU * METERS_TO_PIXELS));
+            p.setViewPitch(Math.toRadians(35));
+        }));
+        scenes.add(new Scene("Paused, Earth", () -> {
+            p.benchFollow(2, -1, 0.85 * H / (RADIUS_M[2] * METERS_TO_PIXELS));
+            p.simulationPaused = true;
+        }));
+        // Last, as it leaves the cinema open. -Dsss.bench.cine: another script (e.g. without iris rays).
+        scenes.add(new Scene("Earthrise cinema", () -> p.benchCinematic(
+                System.getProperty("sss.bench.cine", "cinematics/earthrise.cine"), 8.0)));
+        String only = System.getProperty("sss.bench.only");
+        System.out.printf("%-16s %9s %9s %9s%n", "view", "update", "paint", "frame");
+        for (Scene s : scenes) {
+            if (only != null && !s.label().toLowerCase(Locale.ROOT).contains(only.toLowerCase(Locale.ROOT))) continue;
+            p.goToSimTime(0.0);
+            p.simulationPaused = false;
+            p.setViewPitch(Math.toRadians(DEFAULT_VIEW_PITCH_DEG));
+            s.setup().run();
+            double dt = 1.0 / 60;
+            for (int i = 0; i < 30; i++) { p.advanceFrame(dt); p.paintComponent(bg); }   // warm up
+            int frames = Integer.getInteger("sss.bench.frames", 60);
+            long upd = 0, pnt = 0;
+            for (int i = 0; i < frames; i++) {
+                long t0 = System.nanoTime();
+                p.advanceFrame(dt);
+                long t1 = System.nanoTime();
+                p.paintComponent(bg);
+                long t2 = System.nanoTime();
+                upd += t1 - t0; pnt += t2 - t1;
+            }
+            double u = upd / 1e6 / frames, q = pnt / 1e6 / frames;
+            System.out.printf("%-16s %6.2f ms %6.2f ms %6.2f ms  (~%.0f fps)%n", s.label(), u, q, u + q, 1000.0 / (u + q));
+            String shotDir = System.getProperty("sss.bench.shot");   // optional: each view's last frame
+            if (shotDir != null) {
+                new File(shotDir).mkdirs();
+                try { ImageIO.write(bi, "png", new File(shotDir, s.label().replace(' ', '_').replace(",", "") + ".png")); }
+                catch (Exception ignored) { }
+            }
+        }
+    }
+
+    /** Bench framing: script {@code path} playing in the cinema, as F7 plays it, from {@code t} seconds in. */
+    private void benchCinematic(String path, double t) {
+        try {
+            File f = new File(path);
+            Cinematic.Script sc = Cinematic.parse(Files.readString(f.toPath()), f.getName().replaceFirst("\\.[^.]*$", ""));
+            enterCinema(java.util.List.of(new CinemaMode.Shot(sc, f, sc.name, "")));
+            cinema.seek(t);
+        } catch (Exception e) {
+            throw new IllegalStateException("bench script " + path, e);
+        }
+    }
+
+    /** Bench framing: follow planet {@code i} (or moon {@code m} of it), or the Sun when i < 0, at a fixed zoom. */
+    private void benchFollow(int i, int m, double zoom) {
+        autoZoomEnabled = false;
+        selectedPlanet = -1; selectedMoon = -1; showOnlySelected = false;
+        followingPlanet = i >= 0;
+        followingMoon = i >= 0 && m >= 0;
+        cameraFocusIndex = i; cameraFocusMoon = m;
+        cameraIsApproaching = moonCameraIsApproaching = false;
+        if (i >= 0) {
+            camX = planetX[i] + sunBarycenterX; camY = planetY[i] + sunBarycenterY; camZ = planetZ[i];
+            if (m >= 0) {
+                double[] rel = moonRelPos(i, m);
+                camX += rel[0]; camY += rel[1]; camZ += rel[2];
+                moonCamX = camX; moonCamY = camY;
+            }
+        } else {
+            camX = sunBarycenterX; camY = sunBarycenterY; camZ = 0;
+        }
+        currentZoom = targetZoom = zoom;
+    }
+
+    /** {@code -Dsss.selftest}: print one line per check (assets, then JOGL natives); true if all pass. */
+    private static boolean selfTest() {
+        System.out.println("Java " + System.getProperty("java.version") + " (" + System.getProperty("java.home") + ")");
+        System.out.println("working dir " + System.getProperty("user.dir"));
+        System.out.println("assets dir  " + Assets.DIR);
+        record Check(String name, java.util.concurrent.Callable<Object> test) { }
+        java.util.List<Check> checks = java.util.List.of(
+                new Check("assets folder", () -> Files.isDirectory(Assets.DIR)),
+                new Check("star catalogue", () -> StarCatalog.get() != null),
+                new Check("ELP/MPP02 lunar series", () -> Math.abs(MoonEphemeris.geocentric(0.0)[2] - 3.84e8) < 3e7),   // metres
+                new Check("mission track", () -> SpacecraftTrack.load(Assets.path("missions", "juno.trk.gz")) != null),
+                new Check("texture", () -> ImageIO.read(Assets.file("textures/earth_diffuse.jpg")) != null),
+                new Check("asteroid table", () -> Files.isRegularFile(Assets.path("asteroids", "main_belt_a.csv"))),
+                new Check("JOGL natives", () -> {
+                    com.jogamp.opengl.GLProfile.initSingleton();
+                    return com.jogamp.common.jvm.JNILibLoaderBase.isLoaded("gluegen_rt")
+                        && com.jogamp.common.jvm.JNILibLoaderBase.isLoaded("jogl_desktop");
+                }));
+        boolean ok = true;
+        for (Check c : checks) {
+            String result;
+            try { result = Boolean.TRUE.equals(c.test().call()) ? "ok" : "FAILED"; }
+            catch (Throwable t) { result = "FAILED: " + t; }
+            ok &= result.equals("ok");
+            System.out.printf("  %-24s %s%n", c.name(), result);
+        }
+        // A GL context needs a GPU or a software renderer, which CI machines may lack: report only.
+        try { System.out.println("  default GL profile       " + com.jogamp.opengl.GLProfile.getDefault()); }
+        catch (Throwable t) { System.out.println("  default GL profile       unavailable (" + t.getMessage() + ")"); }
+        System.out.println(ok ? "Self-test passed" : "Self-test FAILED");
+        return ok;
+    }
+
     public static void main(String[] args) {
+        // JOGL also probes OpenGL ES (EGL) when it starts, which on Windows costs 1–2 s; only
+        // desktop GL is ever used here. -Djogl.disable.opengles=false on the command line wins.
+        if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")
+                && System.getProperty("jogl.disable.opengles") == null)
+            System.setProperty("jogl.disable.opengles", "true");
+        // The interactive app (no head-less mode below): start the first frame's setup now.
+        if (java.util.stream.Stream.of("sss.icon", "sss.selftest", "sss.shot", "sss.missionshot", "sss.lessonshot",
+                "sss.aligncheck", "sss.bench", "sss.cine").allMatch(k -> System.getProperty(k) == null))
+            warmUpInBackground();
+        // Icon mode: ray-trace Saturn as the 1024 px app icon (the .icns source, committed as
+        // assets/icon/orrerium.png) and exit. It fills the 824 px grid Apple's icon template
+        // leaves inside the canvas.
+        String iconPath = System.getProperty("sss.icon");
+        if (iconPath != null) {
+            try {
+                if (iconPath.toLowerCase(Locale.ROOT).endsWith(".ico")) SaturnIcon.writeIco(new File(iconPath));
+                else ImageIO.write(SaturnIcon.render(1024, 824, 4), "png", new File(iconPath));
+            }
+            catch (Exception e) { System.err.println("Icon not written: " + e); System.exit(1); }
+            System.out.println("Icon written: " + iconPath);
+            System.exit(0);
+        }
+        // Self-test mode for packaged builds: can this install find its assets and load the
+        // JOGL natives? Exit code 1 if anything is missing. CI runs the .app's launcher with it.
+        if (System.getProperty("sss.selftest") != null) System.exit(selfTest() ? 0 : 1);
         // Off-screen screenshot mode: render showcase frames and exit (no UI).
         String shotDir = System.getProperty("sss.shot");
         if (shotDir != null) {
@@ -6477,33 +9996,38 @@ public class SolarSystemSimulation extends JPanel
             f.setSize(1600, 960);
             f.addNotify();                                     // realise (never shown) so layout is complete
             sim.lessonStudio.aiSnapshot = sim::aiContextSnapshot;
-            sim.lessonStudio.renderShots(lessonDir, root, sim::advanceFrame);
+            sim.lessonStudio.askTutor = _ -> { };              // no chat head-less, but show its links as the app does
+            sim.lessonStudio.renderShots(lessonDir, root, dt -> { sim.advanceFrame(dt); sim.paintForMeter(); });
             f.dispose();
             System.out.println("Lesson shots complete: " + lessonDir);
             System.exit(0);
         }
+        if (System.getProperty("sss.aligncheck") != null) {
+            try { FlatDarkLaf.setup(); } catch (Throwable ignored) { }
+            SolarSystemSimulation sim = new SolarSystemSimulation();
+            sim.computeBarycenter();
+            JPanel root = new JPanel(new BorderLayout());
+            sim.lessonStudio = new LessonStudio(sim, sim.new LessonHost(), sim::onLessonActiveChanged);
+            root.add(sim, BorderLayout.CENTER);
+            root.add(sim.lessonStudio, BorderLayout.EAST);
+            JFrame f = new JFrame();
+            f.setUndecorated(true);
+            f.setContentPane(root);
+            f.setSize(1600, 960);
+            f.addNotify();
+            // On the event thread, so the sim's own animation timer can't move the clock mid-measurement.
+            int[] bad = {0};
+            try { SwingUtilities.invokeAndWait(() -> bad[0] = sim.alignCheck(Boolean.getBoolean("sss.aligncheck.apparent"))); }
+            catch (Exception ex) { ex.printStackTrace(); bad[0] = -1; }
+            f.dispose();
+            System.exit(bad[0] == 0 ? 0 : 1);
+        }
         if (System.getProperty("sss.bench") != null) {
-            SolarSystemSimulation p = new SolarSystemSimulation();
-            p.setSize(1600, 1000);
-            p.computeBarycenter();
-            p.followingPlanet = true; p.cameraFocusIndex = 2;
-            p.camX = p.planetX[2] + p.sunBarycenterX; p.camY = p.planetY[2] + p.sunBarycenterY;
-            p.currentZoom = (0.85 * 1000) / (RADIUS_M[2] * METERS_TO_PIXELS);
-            BufferedImage bi = new BufferedImage(1600, 1000, BufferedImage.TYPE_INT_RGB);
-            Graphics2D bg = bi.createGraphics();
-            double[] fracs = {0.55, 0.85, 1.6};   // Earth fits / fills / overfills the viewport
-            String[] labels = {"Earth fits", "Earth fills", "Earth overfills"};
-            for (int c = 0; c < fracs.length; c++) {
-                p.currentZoom = (fracs[c] * 1000) / (RADIUS_M[2] * METERS_TO_PIXELS);
-                for (int i = 0; i < 40; i++) p.paintComponent(bg);   // warm up
-                int frames = 60;
-                long t0 = System.nanoTime();
-                for (int i = 0; i < frames; i++) p.paintComponent(bg);
-                double ms = (System.nanoTime() - t0) / 1e6 / frames;
-                System.out.printf("%-16s %6.1f ms/frame  (~%.0f fps)%n", labels[c], ms, 1000.0 / ms);
-            }
+            runBench();
             System.exit(0);
         }
+        String cine = System.getProperty("sss.cine");
+        if (cine != null) System.exit(runCinematic(cine) ? 0 : 1);
 
         AppWindow.open();
     }
@@ -6625,11 +10149,9 @@ public class SolarSystemSimulation extends JPanel
         cameraIsApproaching = false;
         autoZoomEnabled = true;
         double moonRadius = MOON_RADIUS_M[planetIndex][moonIndex];
-        double maxRadius = moonRadius * 1.5;
         int screen = Math.min(getWidth(), getHeight());
-        double desired = screen * 0.6;
-        targetZoom = desired / (maxRadius * METERS_TO_PIXELS * 2);
-        targetZoom = Math.max(50.0, Math.min(targetZoom, 50000.0));
+        targetZoom = zoomForDisc(moonRadius, screen * 0.2);   // as the moon auto-zoom frames it
+        targetZoom = Math.max(50.0, Math.min(targetZoom, FREE_MAX_ZOOM));
         currentZoom = targetZoom;
         if (bodyTree != null) syncTreeSelection();
     }

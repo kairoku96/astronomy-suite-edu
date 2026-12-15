@@ -44,6 +44,11 @@ final class MissionPlayer {
         /** Make sure the bodies a mission needs are drawn. */
         void ensureVisible(String... bodies);
         void missionEnded();
+        /**
+         * Play an event's shot in place, its dates counted from {@code start}; {@code done} runs when
+         * it ends or the user takes the view. False if it couldn't be played.
+         */
+        boolean playShot(String script, double start, String title, String subtitle, Runnable done);
     }
 
     private final Host host;
@@ -56,9 +61,35 @@ final class MissionPlayer {
     private double viewRadiusM = 4e8;
     private final Map<Missions.Craft, Prepared> prepared = new HashMap<>();
     private final List<Object[]> hits = new ArrayList<>();    // {Rectangle, Runnable}
+    /** Where the pointer is over the view (or -1), and whether the button is held on a control. */
+    private int ptrX = -1, ptrY = -1;
+    private boolean ptrDown;
     private int timelineScroll = 0;
+    /** Play the events' shots as the mission reaches them. */
+    boolean eventShots = true;
+    /** The clock at the last frame, to see which shots the mission has just reached. */
+    private double lastTick = Double.NaN;
+    /** Shots played since the mission started (or the user went back before them): each plays once. */
+    private final java.util.Set<Missions.Event> shotsPlayed = new java.util.HashSet<>();
 
     MissionPlayer(Host host) { this.host = host; }
+
+    /** When an event's shot begins (UTC sim s): its first key's clock, which may be before the event. */
+    static double shotStart(Missions.Event e) {
+        try { return Cinematic.parse(e.shot, "event", e.sim).clockAt(0); }
+        catch (IllegalArgumentException ex) { return e.sim; }
+    }
+
+    /** The shot the clock has just reached, going forward from {@code from} to {@code to}, or null. */
+    private Missions.Event shotReached(double from, double to) {
+        if (!eventShots || !(to > from) || to - from > 6 * 3600) return null;
+        for (Missions.Event e : active.timeline()) {
+            if (e.shot == null || shotsPlayed.contains(e)) continue;
+            double s = shotStart(e);
+            if (s > from && s <= to) return e;
+        }
+        return null;
+    }
 
     boolean isActive() { return active != null; }
     Missions.Mission active() { return active; }
@@ -75,6 +106,8 @@ final class MissionPlayer {
         paceMul = 1;
         rotatingFrame = m.kind == Missions.Kind.LUNAR;
         timelineScroll = 0;
+        shotsPlayed.clear();
+        lastTick = Double.NaN;
         for (Missions.Craft c : m.craft) prepare(c);
         if (m.kind == Missions.Kind.LUNAR) host.ensureVisible("Earth");
         double[] span = m.span();
@@ -109,6 +142,18 @@ final class MissionPlayer {
     void tick(double dtReal) {
         if (active == null) return;
         double now = host.simTime();
+        // An event with a shot: hand the camera and the clock to it, then carry on from where it ends.
+        double from = lastTick;
+        lastTick = now;
+        Missions.Event ev = host.paused() ? null : shotReached(from, now);
+        if (ev != null) {
+            shotsPlayed.add(ev);
+            if (host.playShot(ev.shot, ev.sim, ev.title, ev.text, () -> {
+                lastTick = host.simTime();
+                autoCamera = true;
+                camReleased = false;
+            })) return;
+        }
         double[] span = active.span();
         if (now > span[1] && !host.paused()) host.setPaused(true);     // mission complete
         Missions.Craft c = followed();
@@ -586,6 +631,10 @@ final class MissionPlayer {
             boolean isCur = i == cur;
             Rectangle r = new Rectangle(x - 4, y - 12, w - 2 * pad + 8, lh);
             if (isCur) { g2.setColor(new Color(100, 150, 255, 55)); g2.fill(r); }
+            if (r.contains(ptrX, ptrY)) {                   // the row under the pointer: clicking jumps to it
+                g2.setColor(new Color(140, 180, 255, ptrDown ? 70 : 40));
+                g2.fill(r);
+            }
             g2.setColor(e.sim <= now ? new Color(170, 185, 210) : TEXT);
             String when = active.kind == Missions.Kind.LUNAR ? shortMet(e.sim - active.launch) : shortDate(e.sim);
             g2.drawString(when, x, y);
@@ -655,20 +704,48 @@ final class MissionPlayer {
     }
 
     private int addButton(Graphics2D g2, String label, int x, int y, int w, int h, Runnable action) {
-        RoundRectangle2D.Double r = new RoundRectangle2D.Double(x, y, w, h, 9, 9);
-        g2.setColor(new Color(60, 80, 130, 150));
+        // Lit while the pointer is over it, sunk while it is held down, as the window's own buttons are.
+        boolean over = new Rectangle(x, y, w, h).contains(ptrX, ptrY), down = over && ptrDown;
+        int sink = down ? 1 : 0;
+        RoundRectangle2D.Double r = new RoundRectangle2D.Double(x, y + sink, w, h, 9, 9);
+        g2.setColor(down ? new Color(45, 62, 105, 190) : over ? new Color(82, 110, 175, 185) : new Color(60, 80, 130, 150));
         g2.fill(r);
-        g2.setColor(new Color(120, 160, 240, 160));
+        g2.setColor(over ? new Color(160, 195, 255, 220) : new Color(120, 160, 240, 160));
         g2.setStroke(new BasicStroke(1f));
         g2.draw(r);
         Font f = g2.getFont();
         g2.setFont(f.deriveFont(Font.PLAIN, 11f));
         FontMetrics fm = g2.getFontMetrics();
-        g2.setColor(TEXT);
-        g2.drawString(label, x + (w - fm.stringWidth(label)) / 2, y + (h + fm.getAscent() - fm.getDescent()) / 2);
+        g2.setColor(over ? Color.WHITE : TEXT);
+        g2.drawString(label, x + (w - fm.stringWidth(label)) / 2, y + sink + (h + fm.getAscent() - fm.getDescent()) / 2);
         g2.setFont(f);
         hits.add(new Object[]{new Rectangle(x, y, w, h), action});
         return w;
+    }
+
+    /** True if (mx, my) is on one of the panel's controls (a button or a timeline row). */
+    boolean hitAt(int mx, int my) {
+        for (Object[] h : hits) if (((Rectangle) h[0]).contains(mx, my)) return true;
+        return false;
+    }
+
+    /**
+     * The pointer moved to (mx, my) (-1 when it left the view), with the button held on a control
+     * or not. Returns true when that changes how a control looks, so the view needs repainting.
+     */
+    boolean setPointer(int mx, int my, boolean down) {
+        Object before = hoverTarget(), wasDown = ptrDown;
+        ptrX = mx; ptrY = my; ptrDown = down;
+        Object now = hoverTarget();
+        return !java.util.Objects.equals(before, now) || (now != null && !wasDown.equals(ptrDown));
+    }
+
+    private Object hoverTarget() {
+        for (int i = hits.size() - 1; i >= 0; i--) {
+            Object[] h = hits.get(i);
+            if (((Rectangle) h[0]).contains(ptrX, ptrY)) return h[0];   // the control's box
+        }
+        return null;
     }
 
     /** Handle a click on the panel; true if consumed. */
@@ -694,6 +771,10 @@ final class MissionPlayer {
         double[] span = active.span();
         double t = e.sim - lead;
         if (t < span[0] && e.sim >= span[0]) t = span[0] + 1;
+        if (e.shot != null) t = Math.min(t, shotStart(e) - 5);    // in time to see its shot
+        double back = t;
+        shotsPlayed.removeIf(x -> shotStart(x) >= back);          // going back: those can play again
+        lastTick = Double.NaN;
         host.jumpTo(t);
         host.setPaused(false);
         timelineScroll = 0;

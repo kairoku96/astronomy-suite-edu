@@ -1,4 +1,6 @@
-# Astronomy Suite
+# Orrerium
+
+<img src="assets/icon/orrerium.png" alt="Orrerium icon: Saturn, ray-traced from the sim's own textures" width="160" align="right">
 
 An interactive Java solar-system simulator with a built-in **Lesson Studio** of
 hands-on, animated 3-D astronomy lessons.
@@ -9,8 +11,8 @@ hands-on, animated 3-D astronomy lessons.
 
 ![Sky from Earth: a winter evening over Greenwich, 2025-01-20](docs/img/sky_orion.png)
 
-The app is a Swing program with a GPU sphere shader (`GLSphereRenderer`) for
-textured planets. The planets, dwarf planets, comets and asteroids move under their
+The app is a Swing program whose 3-D view draws its planets, moons and Sun on the GPU
+(`GLSphereRenderer`, one pass per frame), with a CPU fallback. The planets, dwarf planets, comets and asteroids move under their
 **mutual gravity**, integrated by a symplectic Wisdom–Holman map from JPL Horizons
 initial conditions; every moon is on its real orbit; and the whole scene sits in front
 of the **real star field** (Yale Bright Star Catalogue + Milky Way). The Moon follows the
@@ -51,10 +53,12 @@ The wrapper needs no local Gradle install and auto-provisions a matching JDK:
 
 ```bash
 ./gradlew run                 # build + run (GUI)
-./gradlew run -Pgpu           # GPU sphere shader on from the start
+./gradlew run -Pcpu           # draw the bodies on the CPU instead of the GPU
 ./gradlew run -Pshot=out/dir  # render the head-less showcase PNGs, then exit
+./gradlew run -Pbench         # time typical views (update + paint per frame), then exit
 ./gradlew run -Ppitch=30      # start with the view tilted 30 deg off top-down
 ./gradlew run -Pyaw=45        # start rotated 45 deg in azimuth
+./gradlew run -Pcine=cinematics/lunar-eclipse.cine   # render a cinematic script, then exit
 ```
 
 If the JOGL jars aren't in the default location, point the build at them:
@@ -66,23 +70,129 @@ If the JOGL jars aren't in the default location, point the build at them:
 ### PowerShell (Windows)
 
 ```powershell
-./run2d.ps1              # build + run (GUI)
-./run2d.ps1 -Gpu         # GPU sphere shader on from the start
-./run2d.ps1 -Shot out\shots   # head-less showcase screenshots
+./run.ps1              # build + run (GUI)
+./run.ps1 -Cpu         # draw the bodies on the CPU instead of the GPU
+./run.ps1 -Shot out\shots   # head-less showcase screenshots
 ```
 
 ### Settings and shortcuts
 
 The app remembers its display toggles, the planets and objects shown, the UI size, the time
-speed and the window's size and position in `~/.astronomy-suite/settings.properties` (beside
+speed and the window's size and position in `~/.orrerium/settings.properties` (beside
 the sky view's observer location and the AI key). They are saved when you quit; if you quit
 during a lesson, the settings from before the lesson are saved. Delete the file to go back to
-the defaults. `-Pgpu` / `-Dsss.gpu` overrides the saved GPU choice.
+the defaults. `-Pcpu` / `-Dsss.cpu` overrides the saved GPU choice (View → GPU rendering, key G).
+
+The 3-D view's camera is a real one with a fixed lens: **scrolling flies it** toward the
+target (or away), so nearby bodies grow faster than distant ones, moons swing past, the stars
+keep their size, and a globe seen up close shows less than half of itself, its horizon closing
+in. Near a followed body each notch closes the same share of the remaining height, so the
+approach slows as the surface comes up; it stops 0.4 radii above the ground. **Drag** to orbit
+the view (a flick coasts briefly), **`[` `]`** tilt it, **`,` `.`** turn it, **`\`** returns to
+top-down, and **`+` `-`** fly in and out like the wheel. Each body is drawn in true perspective
+from its own direction, so one near the edge of a wide view shows the face and phase it has
+from there.
 
 The menus show each toggle's single-key shortcut (O, R, L, …). The menu items also have
 shortcuts of their own: **Ctrl+G** go to date, **Ctrl+T** jump to today, **Ctrl+E** next
 events, **Ctrl+L** lessons, **Ctrl+Q** exit and **F1** the list of controls. **Alt** plus the
 underlined letter opens a menu.
+
+## Installing the app (macOS and Windows)
+
+The packaged app is self-contained: it carries its own trimmed Java runtime, JOGL with its
+natives, FlatLaf and the `assets/` folder, so nothing else needs installing (Python is still
+only needed for the coding lesson's cells). Builds come from the **Packages** workflow on
+GitHub: open a run (Actions → Packages, or a pull request's *Checks*) and download from
+*Artifacts*: `orrerium-macos-ARM64` (Apple Silicon), `orrerium-macos-X64` (Intel Mac) or
+`orrerium-windows-x64`. Or build them yourself (below).
+
+### Windows
+
+- **Installer:** run `Orrerium-<version>-setup.exe`. It installs for your user only (no
+  administrator prompt), lets you pick the folder (default `%LOCALAPPDATA%\Programs\Orrerium`),
+  and adds Start-menu and desktop shortcuts. A newer installer upgrades it in place; remove it
+  from **Settings → Apps → Installed apps**.
+- **Portable:** unzip `Orrerium-<version>-windows-x64.zip` anywhere and run
+  `Orrerium\Orrerium.exe`.
+- The builds aren't code-signed, so Microsoft Defender SmartScreen may say *"Windows protected
+  your PC"* the first time: click **More info → Run anyway**.
+
+### macOS
+
+1. Download the `.dmg` for your Mac: `…-MacOS-AppleSilicon.dmg` for Apple Silicon (M1 and
+   later), `…-MacOS-Intel.dmg` for Intel.
+2. Open the `.dmg` and drag **Orrerium** onto **Applications**.
+3. The first launch of an unsigned build is blocked by Gatekeeper ("Apple could not verify
+   'Orrerium' is free of malware…"). To allow it once:
+   - **macOS 15 Sequoia and later:** click **Done**, open **System Settings → Privacy &
+     Security**, scroll to *"Orrerium" was blocked…*, click **Open Anyway** and confirm.
+   - **macOS 14 and earlier:** Control-click (right-click) the app in Applications, choose
+     **Open**, then **Open** again.
+   - Or, in Terminal, clear the download quarantine flag (this also fixes an *"is damaged and
+     can't be opened"* message):
+
+     ```bash
+     xattr -dr com.apple.quarantine "/Applications/Orrerium.app"
+     ```
+
+   A build signed with a Developer ID and notarized (see below) opens without any of this.
+
+Settings and lesson progress live in `~/.orrerium/` as on every platform, so they survive
+reinstalling. (The app used to be called Astronomy Suite; its old `~/.astronomy-suite/` folder is
+moved there on the first launch.)
+
+### Building the packages
+
+With JDK 22 or later (24 or 25 recommended; `JAVA_HOME` is used, or `/usr/libexec/java_home`
+on a Mac), on a Mac or in Git Bash on Windows:
+
+```bash
+./package.sh
+```
+
+Everything lands in `build/package/dist/`: on a Mac `Orrerium.app` and
+`Orrerium-<version>-MacOS-AppleSilicon.dmg` (or `-MacOS-Intel.dmg`); on Windows the `Orrerium\` app folder,
+`Orrerium-<version>-setup.exe` and `Orrerium-<version>-windows-x64.zip`. The Windows installer
+needs the [WiX Toolset](https://wixtoolset.org) (v3.14, or v4/v5 with JDK 24+) on the `PATH`.
+
+The script compiles `src/`, downloads the JOGL 2.6 / GlueGen jars and this platform's natives
+from jogamp.org into `build/jogamp/` (SHA-256 checked; or point `JOGL_DIR` / `GLUEGEN_DIR` at
+your own), jlinks a runtime, builds the app with `jpackage` (icon: `assets/icon/orrerium.png`,
+turned into an `.icns` or `.ico`), launches it once in self-test mode from another folder (as
+Finder or a shortcut does) to check that the assets and natives load, then builds the
+installers. `APP_VERSION=1.2.0 ./package.sh` sets the version, and `./package.sh --app-image`
+stops after the app (that also works on Linux).
+
+A package's runtime matches the JDK's OS and architecture, so each is built on its own
+platform. The GitHub workflow (`.github/workflows/package.yml`) builds all three (Apple Silicon,
+Intel Mac, Windows x64) on a manual run, on `v*` tags (the tag sets the version), and on pull
+requests that touch the packaging.
+
+### Signing and notarization (optional)
+
+Without these the app gets an ad-hoc signature and Gatekeeper's first-launch prompt above.
+With an Apple Developer ID, set:
+
+| Variable | Effect |
+|---|---|
+| `MAC_SIGN_IDENTITY` | e.g. `Developer ID Application: Jane Doe (TEAMID)`: signs the app (hardened runtime, `packaging/macos/entitlements.plist`) and the `.dmg` |
+| `MAC_KEYCHAIN` | keychain holding that identity, if not in the default search list |
+| `NOTARY_PROFILE` | a `xcrun notarytool store-credentials` profile: notarizes and staples the `.dmg` |
+| `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD` | notarize with an app-specific password instead of a profile |
+
+In CI, add the repository secrets `MACOS_CERTIFICATE` (base64 of the `.p12`),
+`MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY` and, for notarization, `APPLE_ID`,
+`APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`; the workflow imports the certificate into a temporary
+keychain and passes them on.
+
+### Where the app finds its assets
+
+Assets are looked up in this order (`src/Assets.java`): the `-Dsss.assets=<dir>` property (the
+packaged app sets it to the folder inside its bundle), then `./assets` in the working directory
+(Gradle and `run.ps1` runs), then an `assets/` folder beside or above the compiled classes or
+jar. So the app works whatever folder it is started from. `-Dsss.selftest` prints where the
+assets were found and checks that they and the JOGL natives load.
 
 ## Lesson Studio
 
@@ -102,7 +212,12 @@ follows the real Mercury through perihelion and aphelion; the flux lesson hides
 every planet and wraps the real Sun in a Gaussian bubble, then flies in close to
 its textured surface. You keep the normal camera controls (drag, scroll;
 double-click returns to the step's view). The panel holds the narration, sliders
-and "check yourself" questions. **Esc** or **← Lessons** restores the simulation
+and "check yourself" questions. A wrong answer says what that choice gets wrong without
+giving the right one away, and a **Stuck? Ask the tutor for a hint** link sends the AI
+assistant a hint request (it sees the step and won't give check answers away); every step
+also has an **Ask the tutor about this step** link. The app remembers whether you answered
+each check right the first time, on your latest run through its lesson, and the lesson
+list shows the counts. **Esc** or **← Lessons** restores the simulation
 exactly as you left it: visibility, date, time speed and camera.
 
 The AST221 bundle's twelve lessons follow the first half of a first astrophysics course (UTM's AST221,
@@ -140,7 +255,7 @@ files (`*Lesson.java`) are in `LessonKit.java`.
 
 Developer flags: `-Dsss.course=AST101` picks the course bundle (default AST221) for the flags below; `-Dsss.lesson=N` starts lesson N of it at start-up (0 = just open the lesson list);
 `-Dsss.lessonshot=<dir>` renders every step of every lesson to PNGs head-less and exits
-(add `-Dsss.lessonshot.only=3,5` for just those lessons, and `-Dsss.lessonshot.solve=true` to fill and run each code cell first);
+(add `-Dsss.lessonshot.only=3,5` for just those lessons, `-Dsss.lessonshot.solve=true` to fill and run each code cell first, and `-Dsss.lessonshot.wrong=true` to also shoot each check just after a wrong answer);
 `-Dsss.missionshot=<dir>[,id…]` renders every timeline event of the missions (e.g.
 `out/m,apollo11`) head-less and exits.
 
@@ -178,7 +293,7 @@ account is required — but does need a free API key. The first time you open th
 click **API key...**, then **Get a free key** (it opens
 [aistudio.google.com/apikey](https://aistudio.google.com/apikey)), sign in with a
 Google account, create a key, and paste it in. The key is saved locally in
-`~/.astronomy-suite/ai.properties` so you only enter it once, and it is only ever
+`~/.orrerium/ai.properties` so you only enter it once, and it is only ever
 sent to Google.
 
 You can also supply the key and tweak the backend with JVM flags or environment
@@ -292,6 +407,22 @@ a staged one.
   mutually consistent with the parent's mass under Kepler's third law (worst 0.7%);
   this caught bad data for Dione, Umbriel, Ariel and Charon.
 
+### The Moon in Earth's shadow
+
+A totally eclipsed Moon is not black. Sunlight that skims Earth's limb is bent into the shadow
+by the air, about 70′ for a ray grazing the ground, and dimmed along its long path through it
+(`UmbraLight`):
+- the lowest rays are reddest and reach the shadow's centre;
+- rays through the ozone layer above the clouds reach its edge, bluer than sunlight
+  (the Chappuis band absorbs red and green);
+- clouds block part of the lowest few kilometres.
+
+The light uses the same gas, aerosol and ozone as Earth's drawn atmosphere, spread over the
+Sun's disc. At the umbra's centre the Moon gets about 10⁻⁵ of full sunlight, as dark and red
+as a typical total eclipse (Danjon L ≈ 2). That is too dim to see without more exposure: the
+cinematic renderer's auto exposure (below) brings it up. **`UmbraLightTest`** checks the
+refraction against the horizon's, the umbra's colour and brightness, and its edge.
+
 ## The other planets' moons
 
 Phobos and Deimos, the four Galilean moons, Titan, Enceladus, Rhea, Mimas, Tethys,
@@ -366,7 +497,8 @@ view smoothly flies into the *Earth Explorer* — a Google-Earth-style globe you
 can keep zooming into, all the way to **street level**.
 
 - **Far out** it's a globe hanging in the solar system: the full-resolution local
-  Earth map, orthographically ray-cast and lit by the Sun with a **date-accurate
+  Earth map, ray-cast through the same perspective camera as the solar view (zooming lowers
+  the eye toward the ground, so the horizon closes in) and lit by the Sun with a **date-accurate
   day/night terminator**, city lights on the night side, and drifting clouds. The
   terminator comes from the apparent Sun of the ephemeris (precession, nutation, sidereal
   time), so the equation of time and the true declination are in it.
@@ -440,11 +572,39 @@ sine-law declination with no equation of time, which put it up to 4° off.
 
 ## The real star field
 
-The 3-D view's background is the real sky: the **Yale Bright Star Catalogue**
-(BSC5, 9096 stars — every naked-eye star) at its true direction, magnitude, colour
-(from B−V) and proper motion, with a Milky Way brightness map, all fixed at
-infinity so they turn with the camera but never parallax. **View → Constellation
-lines** adds the IAU figures.
+The 3-D view's background is the real sky, in physical units (`SkyLight`), fixed at
+infinity so it turns with the camera but never parallaxes:
+- every naked-eye star from the **Yale Bright Star Catalogue** (BSC5, 9096 stars), with
+  proper motion, and the 350 000 other **Tycho-2** stars to V = 10, as points;
+- the light of everything fainter (Tycho-2 below V = 10, and NASA's map of the 1.7 billion
+  **Gaia DR2** stars) as the diffuse Milky Way, calibrated from star counts: the
+  Sagittarius star cloud comes out at 20.7 mag/arcsec² (measured: about 20.5) and the whole
+  sky's starlight at V = −6.6.
+
+Each star is drawn with an energy-conserving point spread function: a sharp core and a faint
+wide halo, so bright stars look bigger without being drawn bigger. Its colour is its
+blackbody's (from B−V). The view shows the sky as a dark-adapted eye sees it: stars to about
+V = 6.5 and a faint, nearly colourless Milky Way. A cinematic can ask for `sky camera`, which
+exposes the sky with the bodies, so stars come out only in dark scenes such as an eclipse.
+**View → Constellation lines** adds the IAU figures.
+
+**The Sun** (`SolarDisc`) has its real radiance, some 46 000 times a sunlit white surface.
+Limb darkening and colour come from the photosphere's temperature profile, which matches
+measured limb darkening to a few percent. Granulation is drawn at its real cell size of
+1.3 Mm, and the Sun gets the same glare as the stars. The glare is light scattered in the eye or
+lens, so it lies over the whole scene: orbits and other lines near the Sun fade into it, and
+they never cross its disc. Only the light that gets past the bodies in front gives glare
+(`SunSight`). With a body in front, the Sun's disc is traced as a grid of rays from the eye:
+rays the solid body stops give nothing, and rays that graze its air are bent, dimmed and
+reddened. Each ray that gets through spreads the same halo as a star, from where it is seen,
+so the glare is the halo convolved with the Sun as it is actually seen. It is round the light
+that gets through, and like any glare it lies over the body as much as beside it; it is never
+cut to the body's outline. As the Sun sinks behind the limb, the glare shrinks and reddens with
+the sliver that is left, and it goes out when the last bent ray is stopped.
+Seen small, the Sun is a blinding white star. Its true colour, a 5772 K blackbody, is white
+with a faint warm tint (sRGB 251, 241, 234). It looks yellow only from the ground, through the
+air. Zoom in until its disc fills the middle of the view and the exposure meters on it, as an
+eye or a camera would. The planets and stars then go dark, and the disc shows its surface.
 
 ## Sky from Earth
 
@@ -513,6 +673,12 @@ mission spans the current date is marked even when no mission is playing.
 | Cassini | | JPL Horizons −82 |
 | New Horizons | | JPL Horizons −98 (to 2030) |
 | Juno | | JPL Horizons −61 (to 2025-09-30) |
+
+A mission whose track files aren't in `assets/missions/` is left out of the menus. That is the
+case for **Apollo 11 and 17** for now: rebuilding them with the current code misses the
+reconstruction's own targets (the LM rendezvous fails, and the return enters at 343 km / −12°
+instead of 121.9 km / −6.5°), so they stay hidden until that is fixed and their tracks are
+rebuilt.
 
 **Playback.** Tracks are stored as segments of ecliptic-J2000 states relative to a centre
 body. The base segment is relative to the Sun (or the Earth for lunar flights), and local
@@ -642,12 +808,223 @@ depth τ (from the ring map's opacity), lit at μ₀ = sin(Sun elevation) and se
 - The **ring shadow on the planet** is sunlight transmitted through the slab, e^(−τ/μ₀).
 - The **planet's shadow on the rings** is ray-traced.
 
+## Atmospheres
+
+Earth, Venus, Mars, Jupiter, Saturn, Uranus, Neptune, Pluto and Titan have a real atmosphere
+over their maps (`Atmosphere`). Sunlight is scattered once by the gas (Rayleigh) and by aerosols or haze
+(Henyey–Greenstein), and absorbed on the way in and out. That single model gives:
+
+- the blue haze over Earth's day side;
+- the reddened light at the terminator;
+- the thin blue limb;
+- Mars' dusty limb and soft twilight;
+- the ring of lit haze round Venus near inferior conjunction;
+- Titan's orange disc, soft terminator and blue limb haze.
+
+It is integrated in a spherical shell for each frame's lighting. The surface under it is dimmed
+by the air along the view ray and lit by the slant sunlight plus diffuse skylight. A shell
+thinner than a pixel is averaged over the pixel, so it neither vanishes nor flickers. While a
+planet moves along its orbit, the scattered light is blended between tables built on a fine
+grid of scattering angles, with the next one built ahead in the background, so the per-frame
+cost stays small.
+
+Those tables assume the view's rays are parallel, which holds for an eye far from the planet.
+From close in (low orbit, or a few radii out) each pixel's ray meets the sunlight at its own
+angle, as much as 30° apart across the view. The air is then read ray by ray: any straight
+ray from an eye outside the air sees what a parallel view at that ray's own scattering angle
+would. That angle and the Sun's bearing about the ray pick the place in tables built on a 2°
+grid. So the horizon seen from orbit is a thin bright band over daylit ground, not twilight.
+A view that has just come in close can need thirty such tables at once (about half a
+second). The live view builds them in the background and keeps the last view's tables until
+they are ready; head-less renders wait for them.
+From inside a planet's shadow the air in front of its disc is dark: Venus from six radii at
+172° phase shows a ring of lit haze and no crescent.
+
+Moons beyond a planet's centre are drawn before the planet, so its air veils one that passes
+behind the limb. The veil dims the moon equally in all colours: it does not redden the light
+coming through the air, as real air would.
+
+**The Sun behind the limb** is seen through the air as it really is (`Atmosphere.Limb`,
+`SphereShader.SunBehind`, both renderers). Each eye ray through the air is bent toward the
+planet and dimmed along its whole path. For Earth the bending is 1.1° at the surface, more than
+the Sun's width, from the same refractivity that lights the Moon in eclipse. Clouds block part of
+the lowest 12 km. A pixel of air with the Sun's disc straight behind it hides the Sun sphere
+drawn there. It then shows the Sun as its own bent rays see it, integrated over the pixel in
+steps of about 1.6 km. As the Sun sets behind Earth seen from orbit, it is cut by the solid
+limb, then squashed into a thin, flattened band in the lowest air, which turns orange and red
+and fades out. This is the flattened Sun of sunsets photographed from the ISS. The other planets'
+air dims and reddens the Sun the same way but is not bent: their refraction is not modelled.
+
+| Body | Constituents | Source of the values |
+|---|---|---|
+| Earth | Air, τ(550 nm) = 0.097 | Bucholtz 1995 |
+| | Aerosol, τ = 0.12, scale height 1.2 km | |
+| | Ozone, 300 DU | |
+| Venus | CO₂ above the cloud tops | |
+| | Upper sulphuric-acid haze, τ = 0.2, scale height 4 km | Pioneer Venus, Venus Express |
+| Mars | Dust, τ = 0.4, absorbing in blue | Wolff et al. 2009; MSL |
+| Saturn | H₂–He above the haze deck, τ = 0.045, scale height 40 km | Rayleigh column at ~0.2 bar |
+| Titan | Disc colour: geometric albedo 0.26 / 0.20 / 0.10 | Karkoschka 1994 |
+| | Upper tholin haze, τ = 0.5, scale height 65 km, absorbing in blue | Huygens DISR (Tomasko et al. 2008) |
+
+The RGB channels stand for 645, 548 and 442 nm, the effective wavelengths of the sRGB
+channels for sunlight. Maps that are already photographs of a planet through its air (all but
+Earth's) are corrected so that the disc centre at full phase still shows the map.
+**`AtmosphereTest`** checks the result against the closed-form thin-layer formula, against
+Beer–Lambert transmittance and against energy conservation. It also checks that per-ray tables
+match the one table at their own angle and that a distant eye's rays see the parallel table.
+It checks that an eye in the shadow sees no sunlit air in front of the disc. It also checks
+Earth's limb rays (their bending, the grazing ray's impact parameter and their reddening), and
+the Sun behind the limb. Seen above the air, the Sun keeps its own brightness. Behind the
+solid limb but within the bending, it is lifted into view, red below and white above. Deeper
+behind, it is hidden. **`SunSightTest`** checks the same past a body's cone: half the light
+when the body's edge crosses the Sun's centre, and a Sun just behind Earth's solid limb bent
+into view, red and lifted above it. It checks that the glare of the traced rays matches the
+whole disc's halo with nothing in front and the sum of every ray's halo, that a half-hidden
+Sun's glare is as bright over the body as beside it at the same distance, and that a hidden
+Sun gives none.
+
+## Brightness
+
+Each body is lit by the sunlight where it is, (1 AU / r)² of the sunlight at Earth, so Jupiter
+gets 1/27 of it and Neptune 1/900. Each map is drawn so that its full disc has the body's
+measured geometric albedo. Planets use NASA's fact sheets; moons use JPL's satellite
+parameters. The maps are pictures stretched for display and keep only their colour and
+contrast: Neptune's map is five times too dark, and the Moon's nearly three times too bright.
+A map of mean reflectance A gives a full disc of albedo ⅔A under Lambert's law, or A under
+lunar-Lambert's. **`LinearLightTest`** checks both factors. Earth is built from measured layers
+(surface, clouds, air) and is left as it is. Saturn's rings take the globe's factor: their
+brightness is still set relative to the globe's map, not from their measured reflectance.
+
+The interactive view adapts to what it shows, as an eye does. Its exposure is divided by the
+light the bodies on screen return, averaged by how much of the screen each covers. A view of
+one planet then looks as its map would at 1 AU. Bodies in the same view keep their true
+brightness ratio: Mars beside Jupiter at their conjunction of April 2000 is 3.2 magnitudes
+fainter, against 3.5 measured. Most of the difference is Mars' opposition surge, which
+Lambert's law leaves out. Planets enlarged into symbols for a lesson are lit as at 1 AU and
+drawn as their maps. Scripts keep their own exposure.
+
+Airless, dusty bodies (the Moon, Mercury and the airless moons) also follow the Moon's measured
+phase curve, 0.026 g + 4·10⁻⁹ g⁴ magnitudes at phase angle g in degrees. The lunar-Lambert law
+sets how light falls across the disc, but on its own it makes a quarter Moon 0.24 as bright as
+the full Moon. The real Moon is 0.09 as bright, because its rough surface hides more of itself
+in shadow as the phase opens. The difference is applied to the sunlight such a body reflects,
+and to the light its planet shines on it at that light's own phase. Full phase is unchanged:
+the albedos above are measured there. **`LinearLightTest`** checks the curve at 30° to 120°.
+
+## Cinematics
+
+`-Dsss.cine=<script>` (or `./gradlew run -Pcine=<script>`) renders a scripted shot frame by
+frame and exits. The frames are numbered PNGs in `renders/<name>/`, plus an MP4 if `ffmpeg`
+is on the PATH. Every frame is drawn at its exact time in the shot, never at however long the
+previous one took, so a render comes out the same every time. Options:
+- `-Dsss.cine.out=<dir>`: another output folder.
+- `-Dsss.cine.every=10`: render every 10th frame for a quick look.
+
+A script is plain text: settings, then camera keyframes (`Cinematic` documents every field).
+
+```
+size 1920 1080
+fps 30
+supersample 2            # drawn at 2x and averaged down in linear light
+motionblur 0.5 4         # shutter open half of each frame, 4 sub-frames
+start 2025-09-07T16:00Z
+
+at 0   target Moon span 3.2 R yaw sun+4 pitch 84 exposure auto
+at 7   date +1h45m
+at 20  date +4h15m yaw sun+6
+```
+
+Each key sets these fields; any it leaves out keep the previous key's value:
+- **`target`**: the body the camera looks at.
+- **`span`**: the height of the view at the target, in `km`, `AU` or the target's radii `R`.
+- **`yaw`** and **`pitch`**: the direction the camera looks from. `yaw sun+φ` is a bearing from
+  the target's Sun direction, so the lighting holds while the target orbits: 0 is full phase,
+  180 is back-lit.
+- **`date`**: the clock, as a UTC date or relative to `start` (`+1h45m`).
+- **`exposure`**: a fixed number of stops, or `auto`.
+- **`fov`** (degrees, the frame's height) or **`lens`** (mm, on a 24 mm-tall frame): the
+  lens. The span is held while the lens changes, so the eye moves to keep the framing. That
+  is a true dolly zoom: up close the near side of a body looms, far off it flattens.
+- **`roll`**: banks the picture about the view axis, in degrees.
+
+A key can instead put the eye above another body: **`from <body> alt <height>`** (`km`, `AU` or
+that body's radii `R`). Without more, the eye is over the point facing the target, so that body
+is behind the camera. **`rise <deg>`** moves the eye round until the target stands that high
+over the body's visible horizon, the horizon's dip at that height included. **`toward sun`**
+moves the eye over the body's sunlit side and rolls the picture to keep the horizon level along
+the bottom. **`toward sun+<deg>`** turns that side about the line to the target, lowering the
+Sun toward the terminator for long shadows. **`toward <deg>`** turns it from the view's own
+"down". A key with `span`, `yaw` or `pitch` leaves the body, and the camera eases between the
+two kinds of key as between any keys.
+
+Between keys every channel follows a monotone cubic. The motion is smooth and never
+overshoots a key. The camera eases in and out at the ends, and the clock keeps a steady rate.
+
+**Exposure.** The bodies' linear light is scaled by 2^EV before the display curve, as a
+camera's exposure would. `auto` meters the bodies' light before exposure, as the
+luminance-weighted mean Σ L² / Σ L. That tracks the lit part of the scene, not how much of the
+frame is dark. The meter adapts like an eye with the `adapt` time constant, in the shot's
+time, for what the camera's moves change. Light that changes because the clock runs is
+followed in the scene's own time, within about a second, as the camera filming it would. An
+eclipse played as hours in seconds keeps its exposure on the meter instead of trailing it by
+real minutes. A fully lit planet of ordinary albedo meters at about 0 EV. A totally eclipsed
+Moon meters at about +13 EV, which is what makes its red light visible. The exposure is never
+let past the one that keeps the highlights off white. The meter also reads Σ L³, so
+Σ L³ / Σ L² is the light where the scene is brightest, and it is held at 0.6, on the display
+curve's shoulder. This applies at once, not adapted. When sunlight comes back onto the
+eclipsed Moon, the first sliver is ten thousand times brighter than the red disc. The camera
+stops down for it in that frame, so the Moon never burns out white. Bodies are lit by the true sunlight at their distance,
+and the meter sees the real light (see [Brightness](#brightness)). With `sky camera`, a body
+too small to show a disc is drawn as a point with the stars' spread, carrying the light its
+disc would have.
+
+Scripts that come with the app:
+- `cinematics/earth-to-moon.cine`: Earth's day side, then a pan to the Moon.
+- `cinematics/lunar-eclipse.cine`: the total lunar eclipse of 7 September 2025.
+- `cinematics/earthrise.cine`: Earth rising over the lunar horizon from 110 km, through a
+  long lens, with a low Sun.
+- `cinematics/saturn-dolly-zoom.cine`: Saturn held the same size while the lens narrows from
+  60° to 3°.
+- `cinematics/orbital-moonrise.cine`: a waxing gibbous Moon rising out of the thin band of
+  Earth's air, seen from 400 km.
+
+**Cinema menu.** The app plays scripts live: **Play a script…** opens one, and the picture is
+letterboxed to the script's frame. Space pauses, ←/→ step a second (Shift: a frame), `,`/`.`
+step a frame, Home/End jump to the ends, and the timeline under the picture scrubs. N or PgDn
+goes to the next shot and PgUp to the one before. L loops, H hides the player, R renders the
+shot in the background (a separate process, its progress shown in the player), and Esc leaves,
+putting the view back as it was.
+**Record the view as a key** (F7) adds the view on screen as a key: the body it is centred on,
+its framing, the bearing from that body's Sun direction, the tilt, the date, the exposure and
+the lens. Each key comes 5 s after the last. **Play the recorded shot** (F8) plays them, and
+**Save…** writes them as a script to edit and render. **Tour of coming events** finds the
+eclipses, transits, oppositions, greatest elongations and close conjunctions of the next two
+years and plays up to eight of them as shots, each with a title card. The rarer kinds go first,
+and conjunctions within 15° of the Sun are left out. A conjunction is shot five stops over
+the meter, held under the highlight ceiling, so the brighter planet sits just under white
+whether it is a point or a disc. The fainter one shows in its true ratio.
+
+**`CinematicTest`** checks the script parser, that the curves never overshoot, the exposure
+meter and adaptation (in the scene's time as the clock runs), the highlight ceiling, and that frames are averaged in linear light. It also checks that a lens
+change at a fixed span is a dolly zoom, that a `from` key puts the eye at its height with the
+target at its rise, that `toward sun` levels the horizon and `sun+` lowers the Sun, and that a
+recorded key plays back as the view it was taken from. **`LensTest`** checks that a sphere off
+the view's axis is drawn along each pixel's own ray.
+
 ## Data sources
 
 - Planet, dwarf-planet, comet, asteroid and satellite states: **JPL Horizons**
   (Solar System Dynamics Group, JPL/Caltech).
 - Stars: **Yale Bright Star Catalogue, 5th revised ed.** (Hoffleit & Warren 1991),
-  CDS catalogue V/50 — `assets/sky/bsc5.csv`.
+  CDS catalogue V/50 — `assets/sky/bsc5.csv`; **Tycho-2** (Høg et al. 2000, *A&A* 355, L27;
+  CDS I/259) — `assets/sky/stars.bin.gz`.
+- Milky Way: NASA Scientific Visualization Studio 4851, "Deep Star Maps 2020", from ESA's
+  Gaia DR2 (ESA/Gaia/DPAC) — `assets/sky/milkyway_gaia.jpg`, built with the fainter Tycho-2
+  stars by `scripts/build_sky_assets.py`.
+- Surface maps and relief: see `assets/textures/ATTRIBUTION.md` (Solar System Scope, LRO
+  LROC and LOLA, MGS MOLA, Black Marble 2016, Blue Marble Next Generation and GEBCO), built
+  by `scripts/build_texture_assets.py`.
 - Constellation lines, label positions and the Milky Way outline:
   [d3-celestial](https://github.com/ofrohn/d3-celestial) © 2015 Olaf Frohn,
   BSD-3-Clause (`assets/sky/LICENSE-d3-celestial.txt`); the Milky Way contours are
@@ -687,17 +1064,27 @@ src/SkyView.java                 Sky from Earth: the planetarium view
 src/LessonStudio.java            lessons: docked panel, 3-D stage, software 3-D renderer
 src/PythonKernel.java            the Python process behind lesson code cells (harness, checks, JSON)
 src/CodeCell.java                one fill-in-the-blank Python cell of a lesson step
-src/GLSphereRenderer.java        GPU sphere shader for textured planets
+src/GLSphereRenderer.java        GPU renderer for the 3-D view's bodies (high-range buffer, one pass a frame)
+src/SphereRaster.java            screen-aligned body rendering: visible window, mip-mapped maps, fast trig
+src/SkyLight.java                the sky in physical units: stars, Milky Way, point spread function
+src/SolarDisc.java               the Sun's photosphere: radiance, limb darkening, granulation
 src/tools/ScreenGrab.java        screenshot helper
 src/tools/FetchMissions.java     downloads + compresses spacecraft tracks from JPL Horizons
 src/tools/FetchElpMpp02.java     downloads + packs the ELP/MPP02 lunar series
 assets/textures/                 planet / moon / sun texture maps
-assets/sky/                      star catalogue, constellation data, Milky Way map
+assets/sky/                      star catalogues, constellation data, Milky Way maps
+scripts/                         build the sky and the measured surface maps from public data
 assets/moon/                     the ELP/MPP02 lunar series (35 901 terms)
 assets/missions/                 spacecraft tracks (*.trk.gz)
+src/Assets.java                  where assets/ is found, whatever the working directory
+src/SaturnIcon.java              the app icon: Saturn ray-traced from its textures (-Dsss.icon=<png>)
+assets/icon/orrerium.png         that render at 1024 px (the .icns and window icons are made from it)
 libs/                            bundled FlatLaf look-and-feel
 build.gradle / settings.gradle   Gradle build (./gradlew run)
-run2d.ps1                        Windows build + launch script
+run.ps1                          Windows build + launch script
+package.sh                       app packaging: macOS .app + .dmg, Windows .exe + .zip (jlink + jpackage)
+packaging/                       macOS signing entitlements; optional macos/Orrerium.icns, windows/Orrerium.ico overrides
+.github/workflows/package.yml    CI: builds the .dmg files and the Windows installer + zip
 ```
 
 ## License

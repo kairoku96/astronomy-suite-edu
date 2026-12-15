@@ -426,6 +426,89 @@ final class MagnitudeLesson extends LessonKit {
                     hud.inset("Energy levels of hydrogen", 270, 300, MagnitudeLesson::bohrInset);
                 }));
 
+        // AST101 checks on the one step it keeps; the AST221 checks below need magnitudes.
+        s.add(step("Check: why only certain colours?", """
+                Starlight passing through hydrogen gas comes out with a few thin dark lines: a few
+                exact colours are missing, and every other colour gets through.
+                """)
+                .reviews("Where absorption lines come from")
+                .only("AST101")
+                .sky(() -> new double[]{285, 55, 120})
+                .enter(() -> {
+                    utm(); host.goToUTC(2026, 9, 22, 1, 0); host.setTime(0);
+                    host.skyLayers(false, false, true, true);
+                })
+                .quiz("Why does hydrogen absorb only certain colours?", 2,
+                      "Hydrogen's electron can only sit at certain energy levels. A photon is absorbed only if its "
+                    + "energy exactly matches a jump between two levels, and a photon's energy sets its colour, so only "
+                    + "those few colours are taken out.",
+                      "Hydrogen gas is red, so it blocks the other colours",
+                      "Dust between the stars blocks those colours",
+                      "Its electron can only jump between fixed energy levels",
+                      "The star doesn't make light at those colours")
+                .why("Cool hydrogen gas is clear. It takes out only a few thin lines, and every other colour, red included, gets through.",
+                     "Dust dims and reddens starlight smoothly across all colours. It can't cut out a few exact colours.",
+                     null,
+                     "The star's hot surface makes light at every colour. The lines are taken out by the gas the light passes through.")
+                .scene((r, hud, t) -> hud.inset("Energy levels of hydrogen", 270, 300, MagnitudeLesson::bohrInset)));
+
+        s.add(step("Check: a fingerprint", """
+                In the lab, hot hydrogen gas glows at exactly **656 nm** (red) and **486 nm**
+                (blue-green). A star's spectrum shows dark lines at exactly **656 nm** and
+                **486 nm**.
+                """)
+                .reviews("Where absorption lines come from")
+                .only("AST101")
+                .sky(() -> new double[]{285, 55, 120})
+                .enter(() -> {
+                    utm(); host.goToUTC(2026, 9, 22, 1, 0); host.setTime(0);
+                    host.skyLayers(false, false, true, true);
+                })
+                .quiz("What does this tell you about the star?", 0,
+                      "An element absorbs the same colours it gives off when hot, the jumps between its energy levels. "
+                    + "Every element has its own set, like a fingerprint, so lines at hydrogen's wavelengths mean there "
+                    + "is hydrogen in the star's outer layers. This is how we know what stars are made of without "
+                    + "visiting them.",
+                      "The star's outer layers contain hydrogen", "The star is moving toward us",
+                      "The star is exactly as hot as the lab gas", "The star is surrounded by a cloud of dust")
+                .why(null,
+                     "Motion toward us would shift the lines to shorter wavelengths (a blueshift). These sit at exactly the lab wavelengths.",
+                     "The wavelengths tell you which element is there, not how hot it is: hydrogen's lines sit at the same wavelengths at any temperature; only their strength changes.",
+                     "Dust dims starlight smoothly across all colours; it doesn't leave thin lines at hydrogen's exact wavelengths.")
+                .scene((r, hud, t) -> {
+                    hud.title("Two spectra", ACCENT);
+                    hud.row("hot hydrogen in the lab", "bright lines at 656 nm and 486 nm");
+                    hud.row("the star", "dark lines at 656 nm and 486 nm", SUN_C);
+                }));
+
+        s.add(step("Check: the strongest hydrogen lines", """
+                Four stars, from cool to hot. Remember that a star's temperature decides which
+                jumps its hydrogen atoms can make.
+                """)
+                .reviews("Where absorption lines come from")
+                .only("AST101")
+                .sky(() -> new double[]{285, 55, 120})
+                .enter(() -> {
+                    utm(); host.goToUTC(2026, 9, 22, 1, 0); host.setTime(0);
+                    host.skyLayers(false, false, true, true);
+                })
+                .quiz("Which star shows the strongest hydrogen lines?", 2,
+                      "Visible hydrogen lines come from atoms whose electron sits in the second level. A cool star has "
+                    + "few atoms lifted that high; a very hot star strips the electron off altogether. In between, near "
+                    + "10,000 K (A stars like Vega), the most atoms sit in the second level, so the lines are strongest.",
+                      "A cool red star, 3,000 K", "The Sun, 5,800 K", "Vega, about 10,000 K", "A blue O star, 40,000 K")
+                .why("At 3,000 K hardly any hydrogen atoms have their electron lifted to the second level, and visible hydrogen lines need atoms that start there.",
+                     "The Sun's hydrogen lines are there but not the strongest: at 5,800 K only a small share of atoms have their electron in the second level. What happens at higher temperatures?",
+                     null,
+                     "At 40,000 K almost all the hydrogen is ionized: the electron has been stripped off, so few atoms are left to absorb.")
+                .scene((r, hud, t) -> {
+                    hud.title("Four stars", ACCENT);
+                    hud.row("cool red M star", "3,000 K", new Color(255, 190, 120));
+                    hud.row("the Sun (G)", "5,800 K", new Color(255, 236, 200));
+                    hud.row("Vega (A)", "about 10,000 K", new Color(230, 236, 255));
+                    hud.row("blue O star", "40,000 K", new Color(170, 190, 255));
+                }));
+
         s.add(step("Check: a bolometric magnitude", """
                 A star has a bolometric flux of **2.5 × 10⁻⁹ W/m²** at Earth. Vega's bolometric flux is
                 f₀ = **2.518 × 10⁻⁸ W/m²**.
@@ -439,6 +522,10 @@ final class MagnitudeLesson extends LessonKit {
                       "m = −2.5 log₁₀(2.5 × 10⁻⁹ / 2.518 × 10⁻⁸) = −2.5 log₁₀(0.0993) = −2.5 × (−1.003) ≈ +2.5. "
                     + "It is 10 times fainter than Vega, and a factor of 10 is 2.5 magnitudes.",
                       "−2.5", "+0.1", "+2.5", "+10")
+                .why("Check the sign: the star is fainter than Vega, and fainter stars have larger, more positive magnitudes.",
+                     "0.1 is the flux ratio itself. The magnitude is −2.5 log₁₀ of that ratio.",
+                     null,
+                     "A factor of 10 in flux is not 10 magnitudes: magnitudes follow the logarithm of the flux, and 5 magnitudes is a factor of 100.")
                 .scene((r, hud, t) -> labelStars(r, SUMMER)));
 
         s.add(step("Check: the Sun's absolute magnitude", """
@@ -451,6 +538,10 @@ final class MagnitudeLesson extends LessonKit {
                       "d = 1.5 × 10¹¹ / 3 × 10¹⁶ = 5 × 10⁻⁶ pc. M = m − 5 log₁₀(d / 10 pc) = −26.8 − 5 log₁₀(5 × 10⁻⁷) "
                     + "= −26.8 + 31.5 = +4.7.",
                       "About +4.7", "About −26.8", "About +31.5", "About −31.5")
+                .why(null,
+                     "−26.8 is the Sun's apparent magnitude, seen from 1 AU. Absolute magnitude is how bright it would look from 10 pc, much farther away.",
+                     "+31.5 is the distance term, −5 log₁₀(d / 10 pc), on its own. Add it to the apparent magnitude, m = −26.8.",
+                     "Moved out to 10 pc the Sun would look much fainter, so its magnitude must go up, not down. Check the sign of the distance term.")
                 .scene((r, hud, t) -> {
                     double[] e = scaleV(pos(host.state("Earth")), 1 / AU);
                     r.line(v(0, 0, 0), e, alpha(SUN_C, 170), 1.6f, true);
@@ -474,6 +565,10 @@ final class MagnitudeLesson extends LessonKit {
                     + "distance (ignoring dust, which reddens starlight).",
                       "V and B − V both increase by 5", "V increases by 5; B − V stays the same",
                       "V stays the same; B − V increases", "Both stay the same")
+                .why("B and V both grow by 5, and B − V is their difference. What happens to a difference when both numbers grow by the same amount?",
+                     null,
+                     "Ten times farther, the star sends 100 times less flux in every band, so its apparent magnitude V must change.",
+                     "V is an apparent magnitude: ten times farther away, 100 times less flux reaches us, and the star looks fainter.")
                 .scene((r, hud, t) -> r.label(host.skyEnu("Rigel"), "Rigel", starColor(tFromBv(-0.03)), 12.5f, 0, -18)));
 
         return new LessonStudio.LessonDef("Intermediate", "How Bright?",
