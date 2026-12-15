@@ -5,13 +5,13 @@
 # It also uses `_ ->` unnamed variables (Java 22+), so it needs JDK 24, not the
 # system JDK 21.
 #
-# Usage:  ./run2d.ps1                 build + run (GUI)
-#         ./run2d.ps1 -BuildOnly      compile only
-#         ./run2d.ps1 -Cpu            run with the bodies drawn on the CPU (the GPU is the default)
-#         ./run2d.ps1 -Shot out\dir   render the head-less showcase PNGs and exit
-#         ./run2d.ps1 -Shot out\dir -Cpu    ... with the CPU path (compare vs GPU)
-#         ./run2d.ps1 -Bench          time typical views, update + paint per frame (add -Cpu for the CPU path)
-#         ./run2d.ps1 -Pitch 30       start with the view tilted 30 deg off top-down
+# Usage:  ./run.ps1                 build + run (GUI)
+#         ./run.ps1 -BuildOnly      compile only
+#         ./run.ps1 -Cpu            run with the bodies drawn on the CPU (the GPU is the default)
+#         ./run.ps1 -Shot out\dir   render the head-less showcase PNGs and exit
+#         ./run.ps1 -Shot out\dir -Cpu    ... with the CPU path (compare vs GPU)
+#         ./run.ps1 -Bench          time typical views, update + paint per frame (add -Cpu for the CPU path)
+#         ./run.ps1 -Pitch 30       start with the view tilted 30 deg off top-down
 #
 # In-app view tilt (reveals orbital inclination + out-of-plane oscillation): drag the mouse
 # vertically, or press [ / ] to tilt and \ to snap back to top-down.
@@ -32,7 +32,7 @@ $cp = @(
     (Join-Path $glue "gluegen-rt-natives-windows-amd64.jar")
 ) -join ";"
 
-$out = Join-Path $root "out2d"
+$out = Join-Path $root "out\classes"
 New-Item -ItemType Directory -Force $out | Out-Null
 
 Write-Host "Compiling the sim..." -ForegroundColor Cyan

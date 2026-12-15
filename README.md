@@ -70,9 +70,9 @@ If the JOGL jars aren't in the default location, point the build at them:
 ### PowerShell (Windows)
 
 ```powershell
-./run2d.ps1              # build + run (GUI)
-./run2d.ps1 -Cpu         # draw the bodies on the CPU instead of the GPU
-./run2d.ps1 -Shot out\shots   # head-less showcase screenshots
+./run.ps1              # build + run (GUI)
+./run.ps1 -Cpu         # draw the bodies on the CPU instead of the GPU
+./run.ps1 -Shot out\shots   # head-less showcase screenshots
 ```
 
 ### Settings and shortcuts
@@ -190,7 +190,7 @@ keychain and passes them on.
 
 Assets are looked up in this order (`src/Assets.java`): the `-Dsss.assets=<dir>` property (the
 packaged app sets it to the folder inside its bundle), then `./assets` in the working directory
-(Gradle and `run2d.ps1` runs), then an `assets/` folder beside or above the compiled classes or
+(Gradle and `run.ps1` runs), then an `assets/` folder beside or above the compiled classes or
 jar. So the app works whatever folder it is started from. `-Dsss.selftest` prints where the
 assets were found and checks that they and the JOGL natives load.
 
@@ -1081,7 +1081,7 @@ src/SaturnIcon.java              the app icon: Saturn ray-traced from its textur
 assets/icon/orrerium.png         that render at 1024 px (the .icns and window icons are made from it)
 libs/                            bundled FlatLaf look-and-feel
 build.gradle / settings.gradle   Gradle build (./gradlew run)
-run2d.ps1                        Windows build + launch script
+run.ps1                          Windows build + launch script
 package.sh                       app packaging: macOS .app + .dmg, Windows .exe + .zip (jlink + jpackage)
 packaging/                       macOS signing entitlements; optional macos/Orrerium.icns, windows/Orrerium.ico overrides
 .github/workflows/package.yml    CI: builds the .dmg files and the Windows installer + zip

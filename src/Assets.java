@@ -9,7 +9,7 @@ import java.nio.file.Path;
  * <ol>
  *   <li>the {@code sss.assets} system property (the packaged macOS app passes
  *       {@code -Dsss.assets=$APPDIR/assets});</li>
- *   <li>{@code ./assets} in the working directory (run2d.ps1, {@code gradlew run}, the tests);</li>
+ *   <li>{@code ./assets} in the working directory (run.ps1, {@code gradlew run}, the tests);</li>
  *   <li>an {@code assets/} folder beside the compiled classes or jar, or a few folders up from it,
  *       so the app still finds it when launched from Finder or a desktop shortcut, where the
  *       working directory is {@code /} or the user's home.</li>
