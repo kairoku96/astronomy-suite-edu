@@ -137,9 +137,14 @@ printf 'Class-Path: %s jogl-all.jar gluegen-rt.jar\n' "$(basename "$FLATLAF")" >
 # The natives go in as plain libraries (loaded from java.library.path, see JAVA_OPTIONS below)
 # rather than inside their jars: GlueGen would otherwise unpack them to /tmp on every launch,
 # and notarization rejects unsigned dylibs hidden inside jars.
+# Unpacked with the JDK's own jar tool: unzip isn't on every runner (GitHub's Windows images).
+UNPACK="$OUT/natives-unpacked"
+rm -rf "$UNPACK"; mkdir -p "$UNPACK"
 for j in "$JOGL_DIR/jogl-all-natives-$NATIVES.jar" "$GLUEGEN_DIR/gluegen-rt-natives-$NATIVES.jar"; do
-    unzip -q -j -o "$j" "natives/$NATIVES/*" -d "$INPUT/natives"
+    (cd "$UNPACK" && "$JBIN/jar" --extract --file "$j" "natives/$NATIVES/") || die "could not unpack $j"
 done
+find "$UNPACK/natives/$NATIVES" -type f -exec cp {} "$INPUT/natives/" \;
+[ -n "$(ls -A "$INPUT/natives")" ] || die "no $NATIVES natives found in the JOGL jars"
 cp -R assets "$INPUT/assets"
 cp LICENSE "$INPUT/"
 
