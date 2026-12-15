@@ -144,9 +144,9 @@ at its real inclination.
 
 ### Sky from Earth
 
-A planetarium for any place on Earth and any date: about 360,000 real stars (the Yale Bright
-Star Catalogue and Tycho-2), the Milky Way from Gaia, constellations, and the Sun, Moon and
-planets where they really are, with twilight and atmospheric refraction.
+A planetarium for any place on Earth and any date: the 9,000 naked-eye stars of the Yale
+Bright Star Catalogue, the Milky Way, constellations, and the Sun, Moon and planets where
+they really are, with twilight and atmospheric refraction.
 
 <table>
 <tr>
